@@ -35,12 +35,12 @@ import argparse
 from dataclasses import dataclass
 from datetime import date
 
-from delta.tables import DeltaTable
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import DoubleType, StringType, StructField, StructType
 
 from spark_jobs.common.batch_date import validate_batch_date
+from spark_jobs.common.delta_io import replace_batch_partition
 from spark_jobs.common.spark_session import (
     get_lakehouse_root,
     get_landing_root,
@@ -117,27 +117,6 @@ def _read_raw(spark: SparkSession, dataset: DailyDataset, source_path: str) -> D
     raise ValueError(f"Unknown reader '{dataset.reader}' for dataset {dataset.name}")
 
 
-def write_daily_partition(df: DataFrame, target_path: str, batch_date: str) -> None:
-    """Atomically replace one `_batch_date` partition of a Bronze Delta table.
-
-    First run creates the table; later runs use `replaceWhere`, which deletes the old rows
-    of that day and inserts the new ones in a single Delta commit (so a crash can never
-    leave the day half-deleted, and re-runs never duplicate).
-    """
-    validate_batch_date(batch_date)  # the value goes into the replaceWhere predicate
-    spark = df.sparkSession
-    writer = df.write.format("delta").partitionBy("_batch_date")
-    if DeltaTable.isDeltaTable(spark, target_path):
-        (
-            writer.mode("overwrite")
-            .option("replaceWhere", f"_batch_date = DATE '{batch_date}'")
-            .option("mergeSchema", "true")  # allow additive schema evolution
-            .save(target_path)
-        )
-    else:
-        writer.mode("overwrite").save(target_path)
-
-
 def ingest_daily_dataset(
     spark: SparkSession,
     dataset: DailyDataset,
@@ -175,7 +154,7 @@ def ingest_daily_dataset(
         # Present but empty -> incomplete delivery. Fail before replaceWhere could delete
         # the rows a previous run already ingested for this day.
         raise ValueError(f"Landing file has no rows (incomplete delivery?): {source_path}")
-    write_daily_partition(bronze_df, target_path, batch_date)
+    replace_batch_partition(bronze_df, target_path, batch_date)
     return bronze_df
 
 
