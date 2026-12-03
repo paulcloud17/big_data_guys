@@ -30,7 +30,15 @@ silver_expenses
     3. `amount_eur` via `silver_fx_rates_daily` on `expense_date`.
 
 Hard DQ (ERROR): zero NULL EUR amounts, non-null + unique business keys per batch.
-Soft DQ (WARN): quarantine ratio > 8%, orphan invoice rate > 2%, expense duplicate rate > 10%.
+Soft DQ (WARN): quarantine ratio > 8%, orphan invoice rate > 2%, duplicate rate > 10%
+(expenses *and* invoices, so a dropped duplicate invoice is always visible in the audit).
+
+Publish order per batch: compute invoices + expenses -> write audit -> enforce the hard DQ
+gate -> only then replace the Silver and quarantine partitions. A failed run never leaves
+invalid rows visible in Silver; the previous version of that day stays in place.
+A batch with no Bronze rows is an error (invoices & expenses arrive every day), so a missing
+partition can never replace an existing Silver day with an empty one.
+Concurrency assumption: one writer per table at a time (DAG `max_active_runs=1`).
 """
 
 from __future__ import annotations
@@ -43,6 +51,7 @@ from pyspark.sql import functions as F
 
 from dq.checks import check_quarantine_ratio, check_unique_key, check_zero_null_eur
 from dq.framework import DQCheckResult, check_not_null, enforce_dq_gate, write_audit_results
+from spark_jobs.common.batch_date import validate_batch_date
 from spark_jobs.common.delta_io import replace_batch_partition
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
 
@@ -116,11 +125,15 @@ def _keep_first_per_key(df: DataFrame, key: str) -> DataFrame:
 
 
 def _load_batch(spark: SparkSession, path: str, batch_date: str) -> DataFrame:
-    return (
+    """Read one `_batch_date` from Bronze; an empty batch is an error (data arrives daily)."""
+    batch = (
         spark.read.format("delta")
         .load(path)
         .filter(F.col("_batch_date") == F.to_date(F.lit(batch_date)))
     )
+    if batch.isEmpty():
+        raise ValueError(f"No Bronze rows for batch_date={batch_date} in {path}")
+    return batch
 
 
 # ----------------------------------------------------------------------------- invoices
@@ -129,9 +142,8 @@ def _load_batch(spark: SparkSession, path: str, batch_date: str) -> DataFrame:
 def transform_invoices(
     spark: SparkSession, batch_date: str, lakehouse_root: str, run_id: str
 ) -> tuple[DataFrame, DataFrame, list[DQCheckResult]]:
+    """Compute (valid, quarantine, DQ results) for one batch. Writes nothing - see `run`."""
     bronze_path = join_path(lakehouse_root, "bronze", "invoices")
-    silver_path = join_path(lakehouse_root, "silver", "silver_invoices")
-    quarantine_path = join_path(lakehouse_root, "silver_quarantine", "invoices")
 
     normalized = (
         _load_batch(spark, bronze_path, batch_date)
@@ -170,12 +182,13 @@ def transform_invoices(
     matched = evaluated.join(known_projects, on="project_id", how="left_semi")
     checked = matched.unionByName(orphans)
 
-    quarantine_df = checked.filter(F.size("dq_reasons") > 0)
+    quarantine_df = checked.filter(F.size("dq_reasons") > 0).localCheckpoint(eager=True)
+    candidates = checked.filter(F.size("dq_reasons") == 0)
     fx_daily = spark.read.format("delta").load(
         join_path(lakehouse_root, "silver", "silver_fx_rates_daily")
     )
     valid_df = (
-        _keep_first_per_key(checked.filter(F.size("dq_reasons") == 0), "inv_id")
+        _keep_first_per_key(candidates, "inv_id")
         .transform(lambda df: add_amount_eur(df, fx_daily, "issued_date", "inv"))
         .withColumn("is_credit_note", F.col("amount") < 0)
         .withColumn("is_paid", F.col("paid_date").isNotNull())
@@ -200,10 +213,11 @@ def transform_invoices(
         )
     ).localCheckpoint(eager=True)
 
-    replace_batch_partition(valid_df, silver_path, batch_date)
-    replace_batch_partition(quarantine_df, quarantine_path, batch_date)
-
-    valid_n, quarantined_n = valid_df.count(), quarantine_df.count()
+    candidates_n, valid_n, quarantined_n = (
+        candidates.count(),
+        valid_df.count(),
+        quarantine_df.count(),
+    )
     orphan_n = orphans.count()
     common = {"run_id": run_id, "batch_date": batch_date, "layer": "silver"}
     results = [
@@ -225,6 +239,14 @@ def transform_invoices(
             check_name="orphan_invoice_rate",
             **common,
         ),
+        check_quarantine_ratio(
+            valid_n,
+            candidates_n - valid_n,
+            max_ratio=MAX_DUPLICATE_RATIO,
+            table_name="silver_invoices",
+            check_name="duplicate_rate",
+            **common,
+        ),
     ]
     return valid_df, quarantine_df, results
 
@@ -235,9 +257,8 @@ def transform_invoices(
 def transform_expenses(
     spark: SparkSession, batch_date: str, lakehouse_root: str, run_id: str
 ) -> tuple[DataFrame, DataFrame, list[DQCheckResult]]:
+    """Compute (valid, quarantine, DQ results) for one batch. Writes nothing - see `run`."""
     bronze_path = join_path(lakehouse_root, "bronze", "expenses")
-    silver_path = join_path(lakehouse_root, "silver", "silver_expenses")
-    quarantine_path = join_path(lakehouse_root, "silver_quarantine", "expenses")
 
     normalized = (
         _load_batch(spark, bronze_path, batch_date)
@@ -266,7 +287,7 @@ def transform_expenses(
         F.when(F.col("amount").isNull() | (F.col("amount") <= 0), F.lit("invalid_amount")),
     )
 
-    quarantine_df = evaluated.filter(F.size("dq_reasons") > 0)
+    quarantine_df = evaluated.filter(F.size("dq_reasons") > 0).localCheckpoint(eager=True)
     candidates = evaluated.filter(F.size("dq_reasons") == 0)
     fx_daily = spark.read.format("delta").load(
         join_path(lakehouse_root, "silver", "silver_fx_rates_daily")
@@ -289,9 +310,6 @@ def transform_expenses(
             "_silver_updated_at",
         )
     ).localCheckpoint(eager=True)
-
-    replace_batch_partition(valid_df, silver_path, batch_date)
-    replace_batch_partition(quarantine_df, quarantine_path, batch_date)
 
     candidates_n, valid_n, quarantined_n = (
         candidates.count(),
@@ -332,7 +350,12 @@ def run(
     lakehouse_root: str | None = None,
     run_id: str | None = None,
 ) -> dict[str, tuple[DataFrame, DataFrame]]:
-    """Build `silver_invoices` and `silver_expenses` for one `batch_date`, then enforce DQ."""
+    """Build `silver_invoices` and `silver_expenses` for one `batch_date`.
+
+    Order: compute -> audit -> hard DQ gate -> publish. Nothing is written to Silver or
+    quarantine unless every ERROR check passed.
+    """
+    validate_batch_date(batch_date)
     resolved_lakehouse = get_lakehouse_root(lakehouse_root)
     resolved_run_id = run_id or f"manual-{batch_date}-{uuid.uuid4().hex[:8]}"
 
@@ -345,8 +368,21 @@ def run(
 
     results = inv_results + exp_results
     write_audit_results(spark, results, join_path(resolved_lakehouse, "dq", "dq_audit_results"))
-    enforce_dq_gate(results)
-    return {"silver_invoices": (inv_valid, inv_q), "silver_expenses": (exp_valid, exp_q)}
+    enforce_dq_gate(results)  # raises BEFORE anything below is published
+
+    outputs = {"silver_invoices": (inv_valid, inv_q), "silver_expenses": (exp_valid, exp_q)}
+    for table, quarantine_table in (
+        ("silver_invoices", "invoices"),
+        ("silver_expenses", "expenses"),
+    ):
+        valid, quarantined = outputs[table]
+        replace_batch_partition(valid, join_path(resolved_lakehouse, "silver", table), batch_date)
+        replace_batch_partition(
+            quarantined,
+            join_path(resolved_lakehouse, "silver_quarantine", quarantine_table),
+            batch_date,
+        )
+    return outputs
 
 
 def parse_args() -> argparse.Namespace:

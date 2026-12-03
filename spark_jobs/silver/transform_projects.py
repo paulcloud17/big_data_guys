@@ -15,11 +15,11 @@ from __future__ import annotations
 import argparse
 import uuid
 
-from delta.tables import DeltaTable
 from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
 from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
+from spark_jobs.common.batch_date import validate_batch_date
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
 
 VALID_PROJECT_STATUSES = ("Planned", "Active", "Completed", "OnHold")
@@ -36,7 +36,14 @@ def run(
     lakehouse_root: str | None = None,
     run_id: str | None = None,
 ) -> tuple[DataFrame, DataFrame]:
-    """Build `silver/silver_projects` and `silver_quarantine/projects`."""
+    """Build `silver/silver_projects` and `silver_quarantine/projects`.
+
+    `projects` is a full load, so both outputs are fully overwritten from the current source
+    (a fixed or removed invalid project leaves no stale quarantine row behind). DQ checks run
+    before anything is written; zero valid projects is a hard failure, because it would make
+    every invoice an orphan.
+    """
+    validate_batch_date(batch_date)
     resolved_lakehouse = get_lakehouse_root(lakehouse_root)
     resolved_run_id = run_id or f"manual-{batch_date}-{uuid.uuid4().hex[:8]}"
 
@@ -77,23 +84,10 @@ def run(
         .filter(F.col("_rn") == 1)
         .drop("_rn")
         .withColumn("_silver_updated_at", F.current_timestamp())
-    )
+    ).localCheckpoint(eager=True)
 
-    valid_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(
-        silver_path
-    )
-
-    if DeltaTable.isDeltaTable(spark, quarantine_path):
-        (
-            quarantine_df.write.format("delta")
-            .mode("overwrite")
-            .option("replaceWhere", f"_batch_date = DATE '{batch_date}'")
-            .save(quarantine_path)
-        )
-    else:
-        quarantine_df.write.format("delta").mode("overwrite").partitionBy("_batch_date").save(
-            quarantine_path
-        )
+    if valid_df.isEmpty():
+        raise ValueError("silver_projects would be empty - refusing to overwrite it")
 
     dq_result = check_not_null(
         valid_df,
@@ -105,7 +99,19 @@ def run(
         severity="ERROR",
     )
     write_audit_results(spark, [dq_result], audit_path)
-    enforce_dq_gate([dq_result])
+    enforce_dq_gate([dq_result])  # raises BEFORE anything below is written
+
+    valid_df.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(
+        silver_path
+    )
+    # Full load -> full overwrite of the quarantine too (no stale partitions from old runs).
+    (
+        quarantine_df.write.format("delta")
+        .mode("overwrite")
+        .option("overwriteSchema", "true")
+        .partitionBy("_batch_date")
+        .save(quarantine_path)
+    )
     return valid_df, quarantine_df
 
 

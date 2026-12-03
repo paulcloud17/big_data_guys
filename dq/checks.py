@@ -18,6 +18,8 @@ from pyspark.sql import functions as F
 
 from dq.framework import DQCheckResult, _parse_batch_date
 
+_SEVERITIES = ("ERROR", "WARN")
+
 
 def _status(failed: bool, severity: str) -> str:
     if not failed:
@@ -37,6 +39,9 @@ def _result(
     failed_count: int,
     total_count: int,
 ) -> DQCheckResult:
+    # A typo like "EROR" would record FAIL but slip past enforce_dq_gate (ERROR only).
+    if severity.upper() not in _SEVERITIES:
+        raise ValueError(f"severity must be one of {_SEVERITIES}, got {severity!r}")
     return DQCheckResult(
         run_id=run_id,
         batch_date=_parse_batch_date(batch_date),
