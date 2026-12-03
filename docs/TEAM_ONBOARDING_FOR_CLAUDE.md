@@ -25,7 +25,12 @@ Keep this file as the project context for the rest of our chat.
 1. **Check my machine — do not install anything without asking me first.** Report what is present/missing:
    - Git (and that `git config user.name` / `user.email` are set and I can access GitHub),
    - Docker Desktop running, with **≥ 8 GB RAM** for Docker
-     (Windows/WSL2: `%USERPROFILE%\.wslconfig` with `memory=8GB`; macOS: Docker Desktop → Settings → Resources),
+     (macOS: Docker Desktop → Settings → Resources; Windows/WSL2: create `%USERPROFILE%\.wslconfig` with
+     both lines below, then run `wsl --shutdown` and restart Docker — without the `[wsl2]` line it is ignored):
+     ```ini
+     [wsl2]
+     memory=8GB
+     ```
    - `uv` (https://docs.astral.sh/uv/). Do NOT use conda/pip for this project — only `uv sync` / `uv run`.
    - NOT needed locally: Spark, Java, Hadoop/winutils, Airflow, PostgreSQL (all run in Docker).
 2. Clone the team repo (not the teacher's) and add the teacher's repo as `upstream`:
@@ -50,6 +55,8 @@ Keep this file as the project context for the rest of our chat.
 6. Once I have put the R2 credentials into `.env`: download the 200-day dev dataset
    (2026-01-01 – 2026-07-19) with `.\scripts\download_data.ps1` (Windows) or `./scripts/download_data.sh`
    (macOS/Linux). It is verified against `MANIFEST.sha256` and lands in `./data/landing` (git-ignored).
+   - Windows fallback: if PowerShell blocks the `.ps1` script (execution policy), run the Python
+     downloader directly from the project folder: `uv run --python 3.11 scripts/download_data.py`.
 7. Read `docs/STUDENT_ASSIGNMENT.md` and `docs/SANITY_CHECKS.md`, then give me a short summary of
    **my part** of the spec (ask me for my role if it's not filled in above) and propose the first feature branch.
 
