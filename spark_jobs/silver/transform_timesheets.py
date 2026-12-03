@@ -160,19 +160,23 @@ def _deduplicate_timesheets(normalized_df: DataFrame) -> DataFrame:
     return deduped_non_null.unionByName(null_id_rows)
 
 
-def _write_batch_partition_idempotently(
+def _replace_batch_partition(
     spark: SparkSession,
     df: DataFrame,
     target_path: str,
     batch_date_iso: str,
 ) -> None:
-    """Replace only `_batch_date = batch_date_iso` in a partitioned Delta table (handles empty)."""
+    """Atomically replace `_batch_date = batch_date_iso` via Delta `replaceWhere`."""
+    writer = df.write.format("delta").partitionBy("_batch_date")
     if DeltaTable.isDeltaTable(spark, target_path):
-        DeltaTable.forPath(spark, target_path).delete(f"_batch_date = DATE '{batch_date_iso}'")
-        if not df.isEmpty():
-            (df.write.format("delta").mode("append").partitionBy("_batch_date").save(target_path))
+        (
+            writer.mode("overwrite")
+            .option("replaceWhere", f"_batch_date = DATE '{batch_date_iso}'")
+            .option("mergeSchema", "true")
+            .save(target_path)
+        )
     else:
-        (df.write.format("delta").mode("overwrite").partitionBy("_batch_date").save(target_path))
+        writer.mode("overwrite").save(target_path)
 
 
 def _build_dq_results(
@@ -365,9 +369,6 @@ def run(
         .select(*SILVER_COLUMNS)
     )
 
-    _write_batch_partition_idempotently(spark, valid_df, silver_path, batch_date_iso)
-    _write_batch_partition_idempotently(spark, quarantine_df, quarantine_path, batch_date_iso)
-
     dq_results = _build_dq_results(
         valid_df=valid_df,
         quarantine_df=quarantine_df,
@@ -378,6 +379,9 @@ def run(
     )
     write_audit_results(spark, dq_results, audit_path)
     enforce_dq_gate(dq_results)
+
+    _replace_batch_partition(spark, valid_df, silver_path, batch_date_iso)
+    _replace_batch_partition(spark, quarantine_df, quarantine_path, batch_date_iso)
 
     return valid_df, quarantine_df
 

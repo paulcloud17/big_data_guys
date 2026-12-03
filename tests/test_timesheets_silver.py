@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 from pathlib import Path
 
+import pytest
 from pyspark.sql import SparkSession
 from pyspark.sql.types import (
     DateType,
@@ -15,6 +16,7 @@ from pyspark.sql.types import (
     TimestampType,
 )
 
+from dq.framework import DQGateFailedError
 from spark_jobs.common.spark_session import join_path
 from spark_jobs.silver.transform_timesheets import run as run_timesheets_silver
 
@@ -285,3 +287,197 @@ def test_silver_timesheets_quarantine_reasons_and_idempotency(
     assert audit_rows["unique_ts_id"] == ("run-2", "ERROR", "PASS", 0)
     assert audit_rows["quarantine_ratio"] == ("run-2", "WARN", "WARN", 4)
     assert audit_rows["zombie_timesheet_count"] == ("run-2", "WARN", "WARN", 1)
+
+
+def test_silver_timesheets_empty_bronze_fails_gate_and_preserves_outputs(
+    spark: SparkSession, tmp_path: Path
+) -> None:
+    lakehouse_root = tmp_path / "lakehouse"
+    d1 = date(2026, 1, 5)
+    bronze_path = join_path(str(lakehouse_root), "bronze", "timesheets")
+    silver_path = join_path(str(lakehouse_root), "silver", "silver_timesheets")
+    quarantine_path = join_path(str(lakehouse_root), "silver_quarantine", "timesheets")
+    audit_path = join_path(str(lakehouse_root), "dq", "dq_audit_results")
+
+    _write_bronze_timesheets(
+        spark,
+        lakehouse_root,
+        [
+            _ts_row(
+                ts_id="TS-KEEP-1",
+                emp_id="EMP_0001",
+                project_id="PRJ_0001",
+                work_date=d1,
+                hours=6.0,
+                batch_date=d1,
+            ),
+            _ts_row(
+                ts_id="TS-BAD-1",
+                emp_id="EMP_0001",
+                project_id=None,
+                work_date=d1,
+                hours=2.0,
+                batch_date=d1,
+            ),
+        ],
+    )
+
+    run_timesheets_silver(
+        spark, batch_date="2026-01-05", lakehouse_root=str(lakehouse_root), run_id="seed-ok"
+    )
+
+    # Replace Bronze partition for 2026-01-05 with 0 rows and rerun -> gate must fail
+    # before touching either Silver or Quarantine outputs.
+    empty_bronze = spark.createDataFrame([], schema=BRONZE_TIMESHEETS_SCHEMA)
+    (
+        empty_bronze.write.format("delta")
+        .mode("overwrite")
+        .option("replaceWhere", "_batch_date = DATE '2026-01-05'")
+        .partitionBy("_batch_date")
+        .save(bronze_path)
+    )
+
+    with pytest.raises(DQGateFailedError, match="non_empty_partition"):
+        run_timesheets_silver(
+            spark,
+            batch_date="2026-01-05",
+            lakehouse_root=str(lakehouse_root),
+            run_id="empty-fail",
+        )
+
+    silver_ids = {
+        (r["ts_id"], r["hours"])
+        for r in spark.read.format("delta").load(silver_path).select("ts_id", "hours").collect()
+    }
+    quarantine_ids = {
+        (r["ts_id"], tuple(r["dq_reasons"]))
+        for r in spark.read.format("delta")
+        .load(quarantine_path)
+        .select("ts_id", "dq_reasons")
+        .collect()
+    }
+    assert silver_ids == {("TS-KEEP-1", 6.0)}
+    assert quarantine_ids == {("TS-BAD-1", ("missing_project_id",))}
+
+    non_empty_audit = (
+        spark.read.format("delta")
+        .load(audit_path)
+        .filter("check_name = 'non_empty_partition'")
+        .first()
+    )
+    assert (non_empty_audit["run_id"], non_empty_audit["status"]) == ("empty-fail", "FAIL")
+
+
+def test_silver_timesheets_corrected_rerun_clears_stale_quarantine_and_isolates_dates(
+    spark: SparkSession, tmp_path: Path
+) -> None:
+    lakehouse_root = tmp_path / "lakehouse"
+    d1 = date(2026, 1, 5)
+    d2 = date(2026, 1, 6)
+    bronze_path = join_path(str(lakehouse_root), "bronze", "timesheets")
+    silver_path = join_path(str(lakehouse_root), "silver", "silver_timesheets")
+    quarantine_path = join_path(str(lakehouse_root), "silver_quarantine", "timesheets")
+
+    _write_bronze_timesheets(
+        spark,
+        lakehouse_root,
+        [
+            _ts_row(
+                ts_id="TS-D1-OK",
+                emp_id="EMP_0001",
+                project_id="PRJ_0001",
+                work_date=d1,
+                hours=5.0,
+                batch_date=d1,
+            ),
+            _ts_row(
+                ts_id="TS-D1-BAD",
+                emp_id="EMP_0001",
+                project_id=None,
+                work_date=d1,
+                hours=3.0,
+                batch_date=d1,
+            ),
+            _ts_row(
+                ts_id="TS-D2-OK",
+                emp_id="EMP_0002",
+                project_id="PRJ_0002",
+                work_date=d2,
+                hours=7.0,
+                batch_date=d2,
+            ),
+            _ts_row(
+                ts_id="TS-D2-BAD",
+                emp_id="EMP_0002",
+                project_id="PRJ_0002",
+                work_date=d2,
+                hours=-1.0,
+                batch_date=d2,
+            ),
+        ],
+    )
+
+    run_timesheets_silver(
+        spark, batch_date="2026-01-05", lakehouse_root=str(lakehouse_root), run_id="d1-initial"
+    )
+    run_timesheets_silver(
+        spark, batch_date="2026-01-06", lakehouse_root=str(lakehouse_root), run_id="d2-initial"
+    )
+
+    # Fix 2026-01-05 in Bronze so all rows are valid (zero quarantine rows for 2026-01-05).
+    fixed_d1_df = spark.createDataFrame(
+        [
+            _ts_row(
+                ts_id="TS-D1-OK",
+                emp_id="EMP_0001",
+                project_id="PRJ_0001",
+                work_date=d1,
+                hours=5.0,
+                batch_date=d1,
+            ),
+            _ts_row(
+                ts_id="TS-D1-BAD",
+                emp_id="EMP_0001",
+                project_id="PRJ_0003",
+                work_date=d1,
+                hours=3.0,
+                batch_date=d1,
+            ),
+        ],
+        schema=BRONZE_TIMESHEETS_SCHEMA,
+    )
+    (
+        fixed_d1_df.write.format("delta")
+        .mode("overwrite")
+        .option("replaceWhere", "_batch_date = DATE '2026-01-05'")
+        .partitionBy("_batch_date")
+        .save(bronze_path)
+    )
+
+    run_timesheets_silver(
+        spark, batch_date="2026-01-05", lakehouse_root=str(lakehouse_root), run_id="d1-fixed"
+    )
+
+    silver_rows = {
+        (r["_batch_date"], r["ts_id"], r["project_id"], r["hours"])
+        for r in spark.read.format("delta")
+        .load(silver_path)
+        .select("_batch_date", "ts_id", "project_id", "hours")
+        .collect()
+    }
+    assert silver_rows == {
+        (d1, "TS-D1-OK", "PRJ_0001", 5.0),
+        (d1, "TS-D1-BAD", "PRJ_0003", 3.0),
+        (d2, "TS-D2-OK", "PRJ_0002", 7.0),
+    }
+
+    quarantine_rows = {
+        (r["_batch_date"], r["ts_id"], tuple(r["dq_reasons"]))
+        for r in spark.read.format("delta")
+        .load(quarantine_path)
+        .select("_batch_date", "ts_id", "dq_reasons")
+        .collect()
+    }
+    assert quarantine_rows == {
+        (d2, "TS-D2-BAD", ("non_positive_hours",)),
+    }
