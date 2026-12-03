@@ -22,8 +22,12 @@ Design decisions:
       `not_null_rate` check instead of silently disappearing.
     - DQ checks run BEFORE writing: if a hard check fails, the previous Silver table stays
       untouched (only the audit rows are written).
-    - Invalid raw FX rows (NULL/<=0 rate, unknown currency, unparseable date) go to
-      `silver_quarantine/fx_rates` with `dq_reasons`; the gap they leave is forward-filled.
+    - Invalid raw FX rows (NULL/<=0/NaN/Infinity rate, unknown currency, unparseable date)
+      go to `silver_quarantine/fx_rates` with `dq_reasons`; the gap they leave is
+      forward-filled. Spark orders NaN *above* every number, so `rate <= 0` alone would let
+      NaN through - non-finite rates are rejected explicitly.
+    - Quarantine is written first, so bad rows are persisted even when no valid rate is left
+      and the spine build fails.
     - Duplicate raw rows for the same (rate_date, pair): keep the latest `_batch_date`,
       then latest `_ingested_at`, then the first row in the file (`_source_row_id`), then the
       lowest rate -> fully deterministic.
@@ -48,6 +52,7 @@ from dq.framework import (
     enforce_dq_gate,
     write_audit_results,
 )
+from spark_jobs.common.batch_date import validate_batch_date
 from spark_jobs.common.spark_session import (
     get_lakehouse_root,
     get_spark_session,
@@ -89,7 +94,13 @@ def _evaluate_bronze(bronze_df: DataFrame) -> DataFrame:
             F.lit("invalid_currency_to"),
         ),
         F.when(F.col("currency_from") == F.col("currency_to"), F.lit("same_currency_pair")),
-        F.when(F.col("rate").isNull() | (F.col("rate") <= 0), F.lit("invalid_rate")),
+        F.when(
+            F.col("rate").isNull()
+            | F.isnan("rate")  # Spark sorts NaN above all numbers, so `<= 0` misses it
+            | (F.col("rate") <= 0)
+            | (F.col("rate") == float("inf")),
+            F.lit("invalid_rate"),
+        ),
     )
     return normalized.withColumn("dq_reasons", F.filter(reasons, lambda r: r.isNotNull()))
 
@@ -178,6 +189,7 @@ def run(
     run_id: str | None = None,
 ) -> tuple[DataFrame, DataFrame]:
     """Build `silver/silver_fx_rates_daily` (spine + LOCF) and `silver_quarantine/fx_rates`."""
+    validate_batch_date(batch_date)
     resolved_lakehouse = get_lakehouse_root(lakehouse_root)
     resolved_run_id = run_id or f"manual-{batch_date}-{uuid.uuid4().hex[:8]}"
 
@@ -192,6 +204,15 @@ def run(
     evaluated = _evaluate_bronze(bronze_df)
 
     quarantine_df = evaluated.filter(F.size("dq_reasons") > 0).drop("rate_date_parsed")
+    # Quarantine is derived from all Bronze rows -> full overwrite. Written before the spine
+    # build, so invalid rows are persisted even if no valid rate remains and the build fails.
+    (
+        quarantine_df.write.format("delta")
+        .mode("overwrite")
+        .option("overwriteSchema", "true")
+        .partitionBy("_batch_date")
+        .save(quarantine_path)
+    )
 
     dedup_window = Window.partitionBy("rate_date", *PAIR_COLS).orderBy(
         F.col("_batch_date").desc(),
@@ -242,14 +263,6 @@ def run(
         .mode("overwrite")
         .option("overwriteSchema", "true")
         .save(silver_path)
-    )
-    # Quarantine is also derived from all Bronze rows -> full overwrite.
-    (
-        quarantine_df.write.format("delta")
-        .mode("overwrite")
-        .option("overwriteSchema", "true")
-        .partitionBy("_batch_date")
-        .save(quarantine_path)
     )
     return fx_daily, quarantine_df
 

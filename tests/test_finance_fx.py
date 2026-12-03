@@ -292,3 +292,72 @@ def test_silver_fx_quarantines_bad_rows_and_fills_the_gap(spark, fx_env) -> None
     _ingest_fx_days(spark, landing_root, lakehouse_root, [bad_day])
     transform_fx_rates.run(spark, "2026-01-14", str(lakehouse_root), run_id="q-fixed")
     assert _load(spark, lakehouse_root, "silver_quarantine", "fx_rates").count() == 0
+
+
+# ---------------------------------------------------------------- hardening (PR #4 review)
+
+
+@pytest.mark.parametrize("bad", ["2026-01-05' OR '1'='1", "2026-02-30", "20260105", ""])
+def test_invalid_batch_date_is_rejected_before_any_write(spark, fx_env, bad) -> None:
+    landing_root, lakehouse_root = fx_env
+    with pytest.raises(ValueError, match="batch_date"):
+        ingest_daily_dataset(spark, FX_RATES, bad, str(landing_root), str(lakehouse_root))
+    with pytest.raises(ValueError, match="batch_date"):
+        transform_fx_rates.run(spark, bad, str(lakehouse_root), run_id="bad-date")
+    # Nothing was overwritten: all 10 weekday partitions are still there.
+    assert _load(spark, lakehouse_root, "bronze", "fx_rates").count() == 60
+
+
+def test_bronze_empty_file_fails_and_keeps_existing_partition(spark, fx_env) -> None:
+    landing_root, lakehouse_root = fx_env
+    day = date(2026, 1, 5)  # Monday, already in Bronze with 6 rows
+    _write_fx_file(landing_root, day, [])  # truncated / incomplete re-delivery
+    with pytest.raises(ValueError, match="no rows"):
+        ingest_daily_dataset(
+            spark, FX_RATES, day.isoformat(), str(landing_root), str(lakehouse_root)
+        )
+    bronze = _load(spark, lakehouse_root, "bronze", "fx_rates")
+    assert bronze.filter(f"_batch_date = DATE '{day.isoformat()}'").count() == 6
+    assert bronze.count() == 60
+
+
+def test_silver_fx_quarantines_nan_and_infinite_rates(spark, fx_env) -> None:
+    landing_root, lakehouse_root = fx_env
+    bad_day = date(2026, 1, 8)  # Thursday
+    rows = _fx_rows(bad_day)
+    rows[0]["rate"] = float("nan")  # EUR->USD
+    rows[1]["rate"] = float("inf")  # USD->EUR
+    _write_fx_file(landing_root, bad_day, rows)  # json.dumps writes NaN / Infinity literals
+    _ingest_fx_days(spark, landing_root, lakehouse_root, [bad_day])
+
+    transform_fx_rates.run(spark, "2026-01-14", str(lakehouse_root), run_id="non-finite")
+
+    quarantine = _load(spark, lakehouse_root, "silver_quarantine", "fx_rates")
+    assert sorted(tuple(r["dq_reasons"]) for r in quarantine.collect()) == [
+        ("invalid_rate",),
+        ("invalid_rate",),
+    ]
+    silver = _load(spark, lakehouse_root, "silver", "silver_fx_rates_daily")
+    assert silver.count() == 84
+    assert silver.filter("rate IS NULL OR isnan(rate) OR rate = double('inf')").count() == 0
+    gap = silver.filter(
+        "rate_date = DATE '2026-01-08' AND currency_from = 'EUR' AND currency_to = 'USD'"
+    ).first()
+    assert gap["rate"] == _rate(date(2026, 1, 7), 0)  # filled from Wednesday
+    assert gap["is_forward_filled"] is True
+
+
+def test_silver_fx_persists_quarantine_when_no_valid_rate_remains(spark, tmp_path: Path) -> None:
+    landing_root, lakehouse_root = tmp_path / "landing", tmp_path / "lakehouse"
+    day = date(2026, 1, 5)
+    rows = _fx_rows(day)
+    for row in rows:
+        row["rate"] = -1.0
+    _write_fx_file(landing_root, day, rows)
+    _ingest_fx_days(spark, landing_root, lakehouse_root, [day])
+
+    with pytest.raises(ValueError, match="No valid FX rates"):
+        transform_fx_rates.run(spark, day.isoformat(), str(lakehouse_root), run_id="all-bad")
+
+    quarantine = _load(spark, lakehouse_root, "silver_quarantine", "fx_rates")
+    assert quarantine.count() == 6

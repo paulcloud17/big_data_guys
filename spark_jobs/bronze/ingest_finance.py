@@ -16,6 +16,17 @@ Pattern (same for all three datasets):
 expected and skipped (Silver forward-fills those days). A missing file on a weekday - for
 any dataset - is a real error and raises `FileNotFoundError` (the real 200-day dataset has
 exactly one FX file per weekday, i.e. no holiday gaps).
+
+A landing file that exists but yields zero rows is treated as an incomplete delivery and
+raises `ValueError` *before* anything is written, so a truncated file on a rerun can never
+wipe an already-ingested Bronze partition.
+
+`batch_date` is validated as an exact ISO date before it is used in paths or in the
+`replaceWhere` predicate (see `spark_jobs.common.batch_date`).
+
+Concurrency assumption: one writer per table at a time. The Airflow DAG runs batch dates
+sequentially (`max_active_runs=1`), so two runs never initialise or overwrite the same
+Bronze table concurrently.
 """
 
 from __future__ import annotations
@@ -29,6 +40,7 @@ from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import DoubleType, StringType, StructField, StructType
 
+from spark_jobs.common.batch_date import validate_batch_date
 from spark_jobs.common.spark_session import (
     get_lakehouse_root,
     get_landing_root,
@@ -112,6 +124,7 @@ def write_daily_partition(df: DataFrame, target_path: str, batch_date: str) -> N
     of that day and inserts the new ones in a single Delta commit (so a crash can never
     leave the day half-deleted, and re-runs never duplicate).
     """
+    validate_batch_date(batch_date)  # the value goes into the replaceWhere predicate
     spark = df.sparkSession
     writer = df.write.format("delta").partitionBy("_batch_date")
     if DeltaTable.isDeltaTable(spark, target_path):
@@ -138,6 +151,7 @@ def ingest_daily_dataset(
     day raises `FileNotFoundError`, so a lost weekday FX file can never be silently
     forward-filled with a stale rate.
     """
+    validate_batch_date(batch_date)
     resolved_landing = get_landing_root(landing_root)
     resolved_lakehouse = get_lakehouse_root(lakehouse_root)
 
@@ -157,6 +171,10 @@ def ingest_daily_dataset(
         .withColumn("_source_file", F.input_file_name())
         .withColumn("_source_row_id", F.monotonically_increasing_id())
     )
+    if bronze_df.isEmpty():
+        # Present but empty -> incomplete delivery. Fail before replaceWhere could delete
+        # the rows a previous run already ingested for this day.
+        raise ValueError(f"Landing file has no rows (incomplete delivery?): {source_path}")
     write_daily_partition(bronze_df, target_path, batch_date)
     return bronze_df
 
