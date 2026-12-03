@@ -89,6 +89,17 @@ docker compose exec spark-master spark-submit \
 docker compose run --rm spark-master pytest -v
 ```
 
+### Finance jobs (per `batch_date`, in this order)
+```bash
+docker compose exec spark-master spark-submit /opt/workspace/spark_jobs/bronze/ingest_finance.py --batch-date 2026-01-05
+docker compose exec spark-master spark-submit /opt/workspace/spark_jobs/silver/transform_projects.py --batch-date 2026-01-05
+docker compose exec spark-master spark-submit /opt/workspace/spark_jobs/silver/transform_fx_rates.py --batch-date 2026-01-05
+docker compose exec spark-master spark-submit /opt/workspace/spark_jobs/silver/transform_invoices_expenses.py --batch-date 2026-01-05
+```
+`fx_rates` has no files on Saturdays/Sundays: the Bronze job skips them and Silver forward-fills
+them (LOCF). A missing FX file on a **weekday** is an error. Design, schemas, DQ checks and the
+validated sanity counts: [`finance.md`](./finance.md).
+
 ---
 
 ## 4. Daily Runs & Historical Backfills (Airflow)
@@ -146,5 +157,12 @@ docker compose exec airflow-scheduler airflow dags trigger medallion_daily_pipel
   ```bash
   docker compose down -v
   docker compose up -d --build
+  ```
+- **Linux: `Permission denied` / "Missing mandatory landing file" although the file exists.**
+  Spark runs as user `spark` (uid 185) in the containers; the downloader can create
+  `./data/landing` with mode `700`, and `./lakehouse` must be writable for uid 185. Fix once:
+  ```bash
+  chmod -R a+rX data/landing        # read access for the containers
+  chmod -R a+rwX lakehouse logs     # write access for Spark / Airflow
   ```
 - <!-- TODO: Add any project-specific issues and fixes you encountered (e.g., weekend `fx_rates` sensor handling, Spark memory tuning, DuckDB Delta lock/refresh notes). -->
