@@ -229,4 +229,26 @@ Run day by day (`2026-01-01` … `2026-01-14`), exactly as the DAG would, then c
 Idempotency: re-running 2026-01-06 (weekday) and 2026-01-10 (Saturday) on top of the 14-day
 lakehouse left every Bronze, Silver and quarantine row count **and** `SUM(amount_eur)` unchanged.
 
-<!-- 200-day results are appended in section 6b once the full backfill has been validated. -->
+### 6b. Full 200-day backfill (`2026-01-01` … `2026-07-19`)
+
+All 200 days run in order on a fresh lakehouse: **200/200 succeeded, 0 ERROR checks**.
+
+| Check (days 1–200) | Expected | Result |
+| :--- | ---: | ---: |
+| Bronze `fx_rates` rows / partitions (weekdays only) | 852 / 142 | 852 / 142 |
+| `silver_fx_rates_daily` rows (200 days × 6 pairs), NULL rates | 1,200, 0 | 1,200, 0 (348 = 58 weekend days × 6 forward-filled) |
+| Raw invoices / EU-format `issued_at` | 62,480 | 62,480 / 6,436 |
+| Orphans quarantined (`orphan_project_id`) | all `PRJ_ORPHAN_*` | 648 (= all raw orphans) |
+| `silver_invoices` rows (unique `inv_id`) | 62,480 − 648 | 61,832 |
+| Credit notes / unpaid in Silver | | 6,188 / 18,638 |
+| NULL `issued_date` / `amount_eur` | 0 / 0 | 0 / 0 |
+| Expenses raw → distinct `exp_id` = Silver | 101,491 → | 92,264 |
+
+Soft checks raised as designed: `duplicate_rate` WARN on 47 expense batches and
+`orphan_invoice_rate` WARN on 7 invoice batches (days where orphans exceeded 2 %); neither stops the pipeline.
+
+Holdout readiness: on top of the full 200-day lakehouse, re-running the last day `2026-07-19`
+(Sunday, no FX file), the Friday `2026-07-17` and an old backfill day `2026-02-10` left every
+Bronze, Silver and quarantine row count **and** `SUM(amount_eur)` unchanged
+(`silver_invoices` 354,424,354.96 EUR, `silver_expenses` 31,845,316.80 EUR). The FX spine kept its
+end date (`2026-07-19`) after the backfill.
