@@ -74,7 +74,7 @@ Under `[valid_from, valid_to)`, a timesheet on `2026-01-02` matches the first re
 | Dataset | Business Key | Tie-Breaker Ordering Rule | Rationale |
 | :--- | :--- | :--- | :--- |
 | `timesheets` | `ts_id` | <!-- TODO --> | <!-- TODO --> |
-| `expenses` | `exp_id` | <!-- TODO --> | <!-- TODO --> |
+| `expenses` | `exp_id` | `orderBy(_source_row_id ASC, _ingested_at ASC)`, keep `row_number() = 1` | First occurrence in the daily file is the original record, later rows are re-sends. `_source_row_id` = `monotonically_increasing_id()` from Bronze (one small file = one partition, so it follows file order) → same winner on every re-run. Removed rows counted in `duplicate_rate`. Same rule for `invoices` (`inv_id`). Details: [`finance.md`](./finance.md#expenses-dedup-tie-breaker) |
 | `employee_surveys` | `survey_id` | <!-- TODO --> | <!-- TODO --> |
 
 ---
@@ -115,6 +115,15 @@ Under `[valid_from, valid_to)`, a timesheet on `2026-01-02` matches the first re
 | Layer | Table | Check Name | Severity | Rule / Threshold | Action on Failure |
 | :--- | :--- | :--- | :---: | :--- | :--- |
 | Silver | `silver_clients` | `not_null_client_id` | `ERROR` | `client_id IS NOT NULL` (Reference sample) | Fail task |
+| Silver | `silver_fx_rates_daily` | `not_null_rate` + completeness | `ERROR` | no NULL rate; 6 pairs × every day of the spine | Fail task, previous table kept |
+| Silver | `silver_invoices`, `silver_expenses` | `not_null_*`, `unique_*` | `ERROR` | business key non-null and unique per batch | Fail task, nothing published |
+| Silver | `silver_invoices`, `silver_expenses` | `zero_null_amount_eur` | `ERROR` | every row converted to EUR | Fail task, nothing published |
+| Silver | `silver_invoices`, `silver_expenses` | `quarantine_ratio` | `WARN` | > 8 % of the batch quarantined | Log, continue |
+| Silver | `silver_invoices` | `orphan_invoice_rate` | `WARN` | > 2 % `project_id` not in `silver_projects` (rows quarantined) | Log, continue |
+| Silver | `silver_invoices`, `silver_expenses` | `duplicate_rate` | `WARN` | > 10 % duplicate business keys removed | Log, continue |
+| Silver | `silver_projects` | `not_null_project_id` | `ERROR` | + zero valid projects is a hard failure | Fail task, previous table kept |
+
+Finance details (quarantine reasons, publish order, validation results): [`finance.md`](./finance.md).
 | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
 
 ---
