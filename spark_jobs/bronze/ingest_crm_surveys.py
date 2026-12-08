@@ -1,25 +1,36 @@
-"""Bronze ingestion skeleton for `crm_events` and `employee_surveys` (JSONL batches).
-
-TODO (Student Deliverable):
-1. Read `<landing_root>/crm_events/date=<batch_date>/part-000.jsonl`, preserving
-   the polymorphic `payload` JSON untouched (read as raw string or map/struct
-   without dropping event-specific fields).
-2. Read `<landing_root>/employee_surveys/date=<batch_date>/part-000.jsonl`
-   (note: pulse surveys only drop on survey wave dates, e.g. Days 9-16 for Wave 1;
-   handle dates without survey drops gracefully!).
-3. Append `_batch_date`, `_ingested_at`, `_source_file` and write idempotently
-   partitioned by `_batch_date` to `bronze/crm_events` and `bronze/employee_surveys`.
-
-Reference: `docs/STUDENT_ASSIGNMENT.md` (Sections 3.1, 3.3, 4.2.A) and `docs/SANITY_CHECKS.md`.
-"""
+"""Load daily CRM events and intermittent employee surveys into Bronze Delta tables."""
 
 from __future__ import annotations
 
 import argparse
+from datetime import date
 
 from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
 
-from spark_jobs.common.spark_session import get_spark_session
+from spark_jobs.common.spark_session import (
+    get_lakehouse_root,
+    get_landing_root,
+    get_spark_session,
+    join_path,
+)
+
+# Keep payload as JSON text: event types may contain different, nested keys.
+CRM_SCHEMA = (
+    "event_id STRING, client_id STRING, event_type STRING, timestamp STRING, payload STRING"
+)
+SURVEY_SCHEMA = (
+    "survey_id STRING, emp_id STRING, submitted_at STRING, enps_score INT, overall_comment STRING, "
+    "answers ARRAY<STRUCT<question_id: STRING, dimension: STRING, "
+    "numeric_score: INT, written_answer: STRING>>"
+)
+
+
+# Published development pulse windows. Files on other dates are still ingested.
+PULSE_WINDOWS = (
+    (date(2026, 1, 9), date(2026, 1, 16)),
+    (date(2026, 2, 20), date(2026, 2, 27)),
+)
 
 
 def run(
@@ -28,8 +39,35 @@ def run(
     landing_root: str | None = None,
     lakehouse_root: str | None = None,
 ) -> None:
-    """TODO: Implement Bronze ingestion for `crm_events` and `employee_surveys`."""
-    raise NotImplementedError("TODO: Implement Bronze CRM & Surveys ingestion.")
+    """Replace the requested date in each table, including an empty non-pulse survey day."""
+    day = date.fromisoformat(batch_date)
+    landing = get_landing_root(landing_root)
+    bronze = join_path(get_lakehouse_root(lakehouse_root), "bronze")
+    survey_source = join_path(landing, "employee_surveys", f"date={day}", "part-000.jsonl")
+    path = spark._jvm.org.apache.hadoop.fs.Path(survey_source)
+    filesystem = path.getFileSystem(spark.sparkContext._jsc.hadoopConfiguration())
+    has_survey = filesystem.exists(path)
+    if not has_survey and any(start <= day <= end for start, end in PULSE_WINDOWS):
+        raise FileNotFoundError(f"Missing scheduled survey file: {survey_source}")
+
+    for dataset, schema in (("crm_events", CRM_SCHEMA), ("employee_surveys", SURVEY_SCHEMA)):
+        source = join_path(landing, dataset, f"date={day}", "part-000.jsonl")
+        if dataset == "employee_surveys" and not has_survey:
+            rows = spark.createDataFrame([], schema)
+        else:
+            rows = spark.read.schema(schema).option("mode", "FAILFAST").json(source)
+        batch = (
+            rows.withColumn("_batch_date", F.lit(day))
+            .withColumn("_ingested_at", F.current_timestamp())
+            .withColumn("_source_file", F.input_file_name())
+        )
+        (
+            batch.write.format("delta")
+            .partitionBy("_batch_date")
+            .mode("overwrite")
+            .option("replaceWhere", f"_batch_date = DATE '{day}'")
+            .save(join_path(bronze, dataset))
+        )
 
 
 def parse_args() -> argparse.Namespace:
