@@ -157,6 +157,23 @@ even out. The absolute times are small because the 14-day sample is small. The t
 imbalance and the removed shuffle are the evidence of the effect.
 <!-- crm-metrics-end -->
 
+**Spark UI evidence** (History Server, application `local-1796947607343`):
+
+- [SortMergeJoin, stage 57](evidence/crm_join_sortmerge.png). Both inputs pass through
+  an `Exchange`, and the stage reads 500.7 KiB / 42,807 records of shuffle. Per task, the
+  median shuffle read is 36.9 KiB / 2,873 records. The max is 232.8 KiB / 21,929 records:
+  one task receives the partition that holds the 19,151 `VIP_CORP_001` events, about
+  6 times the median.
+- [BroadcastHashJoin, stage 61](evidence/crm_join_broadcast.png) and
+  [its task metrics](evidence/crm_join_broadcast_metrics.png). There is no shuffle read
+  for the join: the events are joined in place against the broadcast client table. The
+  `Exchange RoundRobinPartitioning(8)` in the DAG is the benchmark's even input
+  repartition, not a join shuffle. Every task reads the same 133.8 KiB, and task
+  durations range from 33 to 64 ms.
+
+The UI shows executor run time per task. The table above uses launch-to-finish time from
+the event log, so its values are slightly higher.
+
 **Known limitations (CRM and eNPS).**
 
 - **Non-atomic publishing across tables.** Each Silver job replaces its clean,
