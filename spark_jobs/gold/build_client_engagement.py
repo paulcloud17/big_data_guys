@@ -1,13 +1,7 @@
-"""Gold mart skeleton for `gold_client_engagement`.
+"""Build `gold/gold_client_engagement` for one logical batch date.
 
-TODO (Student Deliverable):
-- Grain: `(client_id, client_tier, event_type, event_date)`.
-- Metrics (see `docs/STUDENT_ASSIGNMENT.md` Section 4.2.C):
-  - `event_count`
-  - `avg_api_latency_ms`
-  - `critical_ticket_count`
-  - `pipeline_arr_delta_eur`
-- Write idempotently to `gold/gold_client_engagement` (Delta).
+Grain: `(client_id, client_tier, event_type, event_date)`, written with `replaceWhere`
+on `_batch_date` so a rerun replaces the day instead of appending to it.
 """
 
 from __future__ import annotations
@@ -16,6 +10,7 @@ import argparse
 
 from pyspark.sql import SparkSession
 
+from spark_jobs.common.crm import engagement
 from spark_jobs.common.spark_session import get_spark_session
 
 
@@ -25,8 +20,11 @@ def run(
     lakehouse_root: str | None = None,
     run_id: str | None = None,
 ) -> None:
-    """TODO: Build `gold/gold_client_engagement`."""
-    raise NotImplementedError("TODO: Implement gold_client_engagement.")
+    """Aggregate the day's clean Silver CRM events into the engagement mart.
+
+    `run_id` is accepted for the shared Gold job contract; this job writes no audit rows.
+    """
+    engagement(spark, batch_date, lakehouse_root)
 
 
 def parse_args() -> argparse.Namespace:
