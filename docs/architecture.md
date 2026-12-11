@@ -75,36 +75,87 @@ Under `[valid_from, valid_to)`, a timesheet on `2026-01-02` matches the first re
 | :--- | :--- | :--- | :--- |
 | `timesheets` | `ts_id` | <!-- TODO --> | <!-- TODO --> |
 | `expenses` | `exp_id` | <!-- TODO --> | <!-- TODO --> |
-| `employee_surveys` | `survey_id` | <!-- TODO --> | <!-- TODO --> |
+| `employee_surveys` | `survey_id` | Latest valid UTC submission time, then smallest SHA-256 of business fields, batch date and source path | Ranking precedes explosion and is independent of Spark input order and ingestion time. |
 
 ---
 
+### CRM and survey Silver tables
+
+Daily runs replace the requested `_batch_date` with Delta `replaceWhere`. A backfill uses
+the inclusive date range in the same predicate. Empty replacements clear stale quarantine
+rows. Unrelated dates stay intact. The optional upper bound is intended for contiguous
+Bronze loads. Only CRM requires a batch every day.
+
+| Table | Grain | Fields used downstream |
+| :--- | :--- | :--- |
+| `silver_crm_events` | One event per `event_id` | UTC `event_ts`, `event_date`, `client_id`, `client_tier`, `event_type`, `latency_ms`, `severity`, `arr_delta_eur` |
+| `silver_survey_responses` | One deduplicated `survey_id` | `emp_id`, UTC `submitted_at`, `survey_wave`, `enps_score`, `enps_category`, `is_valid_enps`, `overall_comment` |
+| `silver_survey_answers` | One valid `(survey_id, question_id)` | `emp_id`, `survey_wave`, `dimension`, `numeric_score`, `written_answer`, `has_written_comment`, catalog limits and prompt |
+
+The CRM job retains `payload_raw` and extracts four typed attributes for each of the five
+event types. Attributes of other types remain null. A left join keeps unmatched events
+available for quarantine. All rejected rows include `_batch_date` and `dq_reasons`.
+
+Survey waves 1 and 2 cover 9–16 January and 20–27 February 2026 respectively. A future
+unscheduled submission remains available with a null wave. For each winning submission,
+`explode` produces one row per answer. Question metadata supplies the label and bounds.
+Blank comments are normalized to null and flagged without rejecting a valid score.
+Missing identifiers, unparseable submission times and absent answer arrays go to
+`silver_quarantine/survey_responses`. Invalid scores, unknown or duplicate question
+IDs and inconsistent Q01 scores go to `silver_quarantine/survey_answers`.
+
+For Q01, the submitted score and the unique answer must agree and be in 0–10.
+The raw score remains in `enps_score_raw`. An invalid Q01 leaves the cleaned score and
+category null while the other valid answers survive. Gold should count only
+`is_valid_enps = true` for the eNPS denominator. Detractors score 0–6, Passives 7–8
+and Promoters 9–10. Driver averages use the valid answers to Q02–Q10.
+
 ## 5. Spark Shuffle Skew Analysis (`crm_events` — `VIP_CORP_001`)
 
-`VIP_CORP_001` accounts for roughly **45%** of all `crm_events` rows, causing severe skew during distributed joins/aggregations against `silver_clients`.
+For 1–14 January, `VIP_CORP_001` produces 19,151 of 42,507 events (45.05%). Across
+200 development days the corresponding counts are 270,855 of 601,497. Hash partitioning
+on `client_id` routes all VIP events to the same partition during a sort-merge join.
+Broadcasting the 300-row client dimension allows each task to join its own events
+locally. A later aggregation by client may still require a shuffle.
 
-<!-- TODO: Document:
-1. Baseline skewed run behavior (what went wrong / long tail task durations).
-2. Skew mitigation technique implemented (e.g., Broadcast Join, Spark AQE skew join, or Key Salting — explain why and include Spark configs/salting factor).
-3. Before vs. After metrics from the Spark UI / Spark History Server (`http://localhost:18080`).
-4. Embed or link Spark UI screenshots saved under `docs/images/` (do not commit huge binaries if avoidable; keep compressed PNGs small).
--->
+[`compare_crm_joins.py`](../spark_jobs/compare_crm_joins.py) materializes both inputs
+before measurement. Both left joins use the same eight event partitions. Adaptive
+execution and automatic broadcasting are disabled in a separate SQL session to keep
+the physical plans distinct. The benchmark checks the physical operators, total
+cardinality and a checksum of event and client IDs per tier before comparing the stages.
 
-### Before vs. After Skew Mitigation Metrics
+### Spark UI evidence
 
-| Metric | Unoptimized (Skewed Shuffle Join) | Optimized (Your Strategy) |
-| :--- | :---: | :---: |
-| **Strategy / Config** | Sort-Merge Join (default) | <!-- TODO --> |
-| **Stage Duration** | <!-- TODO --> | <!-- TODO --> |
-| **Max Task Duration vs. Median** | <!-- TODO --> | <!-- TODO --> |
-| **Max Shuffle Read Size per Task** | <!-- TODO --> | <!-- TODO --> |
-| **Spill (Memory / Disk)** | <!-- TODO --> | <!-- TODO --> |
+The [verification command](runbook.md#crm-and-enps) exports the application, job and
+stage IDs along with the task metrics from the same event log used by Spark History
+Server. For each query the measured stage performs the join and the partial aggregation.
+The final reduction of tier totals is excluded. Task durations are measured from launch
+to finish, shuffle read is local plus remote bytes, and spill totals cover all successful
+tasks in the selected attempt.
 
-### Spark UI Screenshots
+<!-- crm-metrics-start -->
+Measured with `scripts/verify_crm_enps.py --days 14` (local[2], 8 shuffle partitions,
+AQE and auto-broadcast disabled for the comparison). The input is 42,507 events, of which
+19,151 (45.05%) belong to `VIP_CORP_001`, joined with 300 clients. Both runs return the same
+per-tier checksums.
 
-<!-- TODO: Add screenshots showing stage task summary / event timeline before and after optimization. -->
-- **Baseline (Skewed):** `<!-- TODO: add screenshot link -->`
-- **Optimized:** `<!-- TODO: add screenshot link -->`
+| Metric (join stage) | SortMergeJoin | BroadcastHashJoin |
+| :--- | ---: | ---: |
+| Tasks | 8 | 8 |
+| Stage duration | 790 ms | 271 ms |
+| Max task duration | 370 ms | 76 ms |
+| Median task duration | 125.5 ms | 60.5 ms |
+| Max / median task ratio | 2.9x | 1.3x |
+| Peak shuffle read per task | 238,343 B | 0 B |
+| Memory / disk spill | 0 / 0 B | 0 / 0 B |
+
+With the sort-merge join, all 19,151 `VIP_CORP_001` rows hash to the same shuffle
+partition. The slowest task runs at 2.9 times the median. The broadcast join ships the 300-row client table
+to every executor. This removes the shuffle on the event side, so the hot key never
+concentrates in one partition. The stage becomes 2.9 times faster, and task times
+even out. The absolute times are small because the 14-day sample is small. The task
+imbalance and the removed shuffle are the evidence of the effect.
+<!-- crm-metrics-end -->
 
 ---
 
@@ -115,6 +166,10 @@ Under `[valid_from, valid_to)`, a timesheet on `2026-01-02` matches the first re
 | Layer | Table | Check Name | Severity | Rule / Threshold | Action on Failure |
 | :--- | :--- | :--- | :---: | :--- | :--- |
 | Silver | `silver_clients` | `not_null_client_id` | `ERROR` | `client_id IS NOT NULL` (Reference sample) | Fail task |
+| Silver | `silver_crm_events` | `non_empty`, `unique_event_id` | `ERROR` | At least one clean event per day, no duplicate clean IDs | Stop before replacing Silver |
+| Silver | `silver_crm_events` | `quarantined_events` | `WARN` | Missing ID, unknown client or type, bad time/date or malformed payload | Quarantine offending events |
+| Silver | `silver_survey_responses` | `duplicate_survey_id`, `unexpected_answer_count`, `invalid_enps`, `quarantined_responses` | `WARN` | Extra copies, size other than ten, invalid Q01 or invalid submission | Log counts and isolate invalid records |
+| Silver | `silver_survey_answers` | `quarantined_answers`, `missing_written_answer` | `WARN` | Invalid answer or absent text | Quarantine invalid answers and count missing comments before the split |
 | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
 
 ---

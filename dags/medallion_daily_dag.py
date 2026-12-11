@@ -43,6 +43,17 @@ DEFAULT_ARGS = {
 }
 
 
+def spark_job(task_id, script, run_id=False):
+    """Submit a parameterized Spark job; pass the Airflow run id to jobs that audit DQ."""
+    command = (
+        '/opt/spark/bin/spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
+        + "/opt/workspace/spark_jobs/" + script + ' --batch-date "{{ ds }}"'
+    )
+    if run_id:
+        command += ' --run-id "{{ run_id }}"'
+    return BashOperator(task_id=task_id, bash_command=command)
+
+
 with DAG(
     dag_id="medallion_daily_pipeline",
     description="Parameterized daily Medallion Lakehouse pipeline (starter scaffold)",
@@ -76,7 +87,7 @@ with DAG(
         ingest_reference_todo = EmptyOperator(task_id="ingest_reference_todo")
         ingest_hr_todo = EmptyOperator(task_id="ingest_hr_todo")
         ingest_finance_todo = EmptyOperator(task_id="ingest_finance_todo")
-        ingest_crm_surveys_todo = EmptyOperator(task_id="ingest_crm_surveys_todo")
+        ingest_crm_surveys = spark_job("ingest_crm_surveys", "bronze/ingest_crm_surveys.py")
 
     # TODO: Wire Bronze DQ gate validating mandatory daily partitions & row counts.
     dq_bronze_gate = EmptyOperator(task_id="dq_bronze_gate")
@@ -98,12 +109,14 @@ with DAG(
         # Facts & Surveys (depend on conformed dimensions / FX rates)
         transform_timesheets_todo = EmptyOperator(task_id="transform_timesheets_todo")
         transform_invoices_expenses_todo = EmptyOperator(task_id="transform_invoices_expenses_todo")
-        transform_crm_events_todo = EmptyOperator(task_id="transform_crm_events_todo")
-        transform_surveys_todo = EmptyOperator(task_id="transform_surveys_todo")
+        transform_crm_events = spark_job(
+            "transform_crm_events", "silver/transform_crm_events.py", run_id=True
+        )
+        transform_surveys = spark_job("transform_surveys", "silver/transform_surveys.py", run_id=True)
 
         transform_employees_scd2_todo >> transform_timesheets_todo
         transform_fx_rates_todo >> transform_invoices_expenses_todo
-        transform_clients >> transform_crm_events_todo
+        transform_clients >> transform_crm_events
 
     # TODO: Wire Silver DQ gate (SCD2 no-overlap, zero NULL EUR amounts, quarantine warn ratio).
     dq_silver_gate = EmptyOperator(task_id="dq_silver_gate")
@@ -112,7 +125,7 @@ with DAG(
         # TODO: Replace placeholders with parallel Gold mart PySpark tasks.
         gold_project_profitability_todo = EmptyOperator(task_id="gold_project_profitability_todo")
         gold_department_finance_todo = EmptyOperator(task_id="gold_department_finance_todo")
-        gold_client_engagement_todo = EmptyOperator(task_id="gold_client_engagement_todo")
+        gold_client_engagement = spark_job("gold_client_engagement", "gold/build_client_engagement.py")
         gold_hr_enps_analytics_todo = EmptyOperator(task_id="gold_hr_enps_analytics_todo")
         gold_employee_churn_features_todo = EmptyOperator(
             task_id="gold_employee_churn_features_todo"
