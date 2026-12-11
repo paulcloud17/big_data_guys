@@ -91,8 +91,11 @@ def add_stage_metrics(report: dict) -> dict:
     with Path(report.pop("log")).open(encoding="utf-8") as stream:
         for line in stream:
             if not line.startswith(
-                ('{"Event":"SparkListenerJobStart"', '{"Event":"SparkListenerStageCompleted"',
-                 '{"Event":"SparkListenerTaskEnd"')
+                (
+                    '{"Event":"SparkListenerJobStart"',
+                    '{"Event":"SparkListenerStageCompleted"',
+                    '{"Event":"SparkListenerTaskEnd"',
+                )
             ):
                 continue
             event = json.loads(line)
@@ -118,7 +121,8 @@ def add_stage_metrics(report: dict) -> dict:
             # A reused shuffle can be listed under a skipped stage ID. Match its exact RDDs.
             ids = {r["RDD ID"] for r in parent["RDD Info"]}
             stage = next(
-                info for info in reversed(stages.values())
+                info
+                for info in reversed(stages.values())
                 if info["Stage ID"] < parent["Stage ID"]
                 and {r["RDD ID"] for r in info["RDD Info"]} == ids
             )

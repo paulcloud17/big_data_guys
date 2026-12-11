@@ -44,14 +44,23 @@ DEFAULT_ARGS = {
 
 
 def spark_job(task_id, script, run_id=False):
-    """Submit a parameterized Spark job; pass the Airflow run id to jobs that audit DQ."""
+    """Submit a parameterized Spark job.
+
+    The Airflow run id is user-controlled (manual triggers), so it reaches the shell only
+    through an environment variable inside double quotes and is never rendered into the
+    command text. The job receives it as a single argument value.
+    """
     command = (
         '/opt/spark/bin/spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
-        + "/opt/workspace/spark_jobs/" + script + ' --batch-date "{{ ds }}"'
+        + "/opt/workspace/spark_jobs/"
+        + script
+        + ' --batch-date "{{ ds }}"'
     )
+    env = None
     if run_id:
-        command += ' --run-id "{{ run_id }}"'
-    return BashOperator(task_id=task_id, bash_command=command)
+        command += ' --run-id "$AIRFLOW_RUN_ID"'
+        env = {"AIRFLOW_RUN_ID": "{{ run_id }}"}
+    return BashOperator(task_id=task_id, bash_command=command, env=env, append_env=True)
 
 
 with DAG(
@@ -112,7 +121,9 @@ with DAG(
         transform_crm_events = spark_job(
             "transform_crm_events", "silver/transform_crm_events.py", run_id=True
         )
-        transform_surveys = spark_job("transform_surveys", "silver/transform_surveys.py", run_id=True)
+        transform_surveys = spark_job(
+            "transform_surveys", "silver/transform_surveys.py", run_id=True
+        )
 
         transform_employees_scd2_todo >> transform_timesheets_todo
         transform_fx_rates_todo >> transform_invoices_expenses_todo
@@ -125,7 +136,9 @@ with DAG(
         # TODO: Replace placeholders with parallel Gold mart PySpark tasks.
         gold_project_profitability_todo = EmptyOperator(task_id="gold_project_profitability_todo")
         gold_department_finance_todo = EmptyOperator(task_id="gold_department_finance_todo")
-        gold_client_engagement = spark_job("gold_client_engagement", "gold/build_client_engagement.py")
+        gold_client_engagement = spark_job(
+            "gold_client_engagement", "gold/build_client_engagement.py", run_id=True
+        )
         gold_hr_enps_analytics_todo = EmptyOperator(task_id="gold_hr_enps_analytics_todo")
         gold_employee_churn_features_todo = EmptyOperator(
             task_id="gold_employee_churn_features_todo"

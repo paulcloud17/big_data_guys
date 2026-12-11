@@ -1,8 +1,10 @@
 """Run CRM daily jobs, reconcile counts, and optionally repeat a date range."""
+
 import argparse
 from datetime import date, timedelta
 
 from pyspark.sql import functions as F
+
 from spark_jobs.bronze.ingest_crm_surveys import run as ingest_crm_surveys
 from spark_jobs.common.crm import engagement, silver_events, table_path
 from spark_jobs.common.spark_session import get_spark_session
@@ -10,7 +12,12 @@ from spark_jobs.common.spark_session import get_spark_session
 
 def check(spark, day):
     def daily(layer, name):
-        return spark.read.format("delta").load(table_path(None, layer, name)).filter(F.col("_batch_date") == day)
+        return (
+            spark.read.format("delta")
+            .load(table_path(None, layer, name))
+            .filter(F.col("_batch_date") == day)
+        )
+
     bronze = daily("bronze", "crm_events").count()
     good = daily("silver", "silver_crm_events").count()
     bad = daily("silver_quarantine", "crm_events").count()

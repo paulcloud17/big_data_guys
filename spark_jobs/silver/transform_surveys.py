@@ -49,9 +49,10 @@ def prepare_responses(raw: DataFrame) -> DataFrame:
             .when(F.col("enps_score") >= 0, "Detractor"),
         )
         .withColumn(
+            # The wave follows the submission time, so a late-delivered file keeps its wave.
             "survey_wave",
-            F.when(F.col("_batch_date").between("2026-01-09", "2026-01-16"), 1).when(
-                F.col("_batch_date").between("2026-02-20", "2026-02-27"), 2
+            F.when(F.to_date("submitted_at").between("2026-01-09", "2026-01-16"), 1).when(
+                F.to_date("submitted_at").between("2026-02-20", "2026-02-27"), 2
             ),
         )
         .withColumn(
@@ -154,6 +155,15 @@ def run(
 ) -> None:
     batch = Batch(spark, batch_date, lakehouse_root, run_id, end_date)
     raw = batch.read("bronze", "employee_surveys").filter(batch.predicate)
+    if not batch.exists("bronze", "survey_questions"):
+        # Most days have no pulse survey: do not block the daily DAG on a missing catalog.
+        if raw.isEmpty():
+            print(f"No survey rows for {batch.predicate}; skipping without a question catalog")
+            return
+        raise FileNotFoundError(
+            "bronze/survey_questions is required to validate survey answers; "
+            "run bronze/ingest_reference.py first"
+        )
     questions = batch.read("bronze", "survey_questions")
     # Reject an ambiguous lookup before it can multiply responses or overwrite good output.
     metadata = questions.select("question_id", "scale_min", "scale_max").collect()

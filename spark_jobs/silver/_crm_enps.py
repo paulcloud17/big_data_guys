@@ -43,6 +43,11 @@ class Batch:
         self.run_id = run_id or f"manual-{self.start}-{self.end}"
         self.checks: list[DQCheckResult] = []
 
+    def exists(self, layer: str, table: str) -> bool:
+        from delta.tables import DeltaTable
+
+        return DeltaTable.isDeltaTable(self.spark, join_path(self.root, layer, table))
+
     def read(self, layer: str, table: str) -> DataFrame:
         return self.spark.read.format("delta").load(join_path(self.root, layer, table))
 

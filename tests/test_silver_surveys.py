@@ -124,3 +124,29 @@ def test_survey_partitions_idempotency_and_invalid_q01(spark, tmp_path: Path):
     assert read("silver_quarantine/survey_answers").count() == 0
     assert read("silver/silver_survey_answers").count() == 20
     assert read("silver/silver_survey_responses").count() == 2
+
+
+def test_wave_follows_submission_time(spark):
+    late = list(_response("late", 9, day=date(2026, 1, 16), hour=23))
+    late[6] = date(2026, 1, 17)  # file delivered the day after the wave ends
+    outside = _response("outside", 9, day=date(2026, 3, 1))
+    rows = prepare_responses(spark.createDataFrame([tuple(late), outside], SCHEMA)).collect()
+    waves = {r.survey_id: r.survey_wave for r in rows}
+    assert waves == {"late": 1, "outside": None}
+
+
+def test_missing_question_catalog(spark, tmp_path: Path):
+    root = str(tmp_path)
+    surveys = str(tmp_path / "bronze/employee_surveys")
+    spark.createDataFrame([], SCHEMA).write.format("delta").save(surveys)
+    run(spark, "2026-01-01", root, "no-pulse")  # quiet day: no catalog needed
+    assert not (tmp_path / "silver").exists()
+
+    raw = spark.createDataFrame([_response("S1", 9)], SCHEMA)
+    raw.write.format("delta").mode("overwrite").save(surveys)
+    try:
+        run(spark, str(DAY), root, "pulse")
+    except FileNotFoundError as error:
+        assert "survey_questions" in str(error)
+    else:
+        raise AssertionError("A pulse day without a question catalog must fail")

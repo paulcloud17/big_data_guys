@@ -137,10 +137,13 @@ jobs after loading the full interval into Bronze. Repeat a single date to replac
 output and audit scopes. Missing survey rows outside pulse windows are expected.
 A missing Bronze table means the upstream ingestion has not initialized it.
 
-`spark_jobs/crm_backfill.py --start 2026-01-01 --end 2026-01-14 --repeat` runs Bronze,
-Silver and Gold for CRM day by day, runs each day twice and fails if any count changes
-(`bronze = silver + quarantine` and `silver = sum(gold.event_count)`). It needs
-`silver/silver_clients` first.
+The CRM backfill runs Bronze, Silver and Gold day by day. With `--repeat` it runs each
+day twice and fails if any count changes (`bronze = silver + quarantine` and
+`silver = sum(gold.event_count)`). It needs `silver/silver_clients` first.
+
+```powershell
+docker compose run --rm --no-deps -T -e "SPARK_MASTER_URL=local[2]" spark-master /opt/spark/bin/spark-submit --master "local[2]" --driver-memory 2g /opt/workspace/spark_jobs/crm_backfill.py --start 2026-01-01 --end 2026-01-14 --repeat
+```
 
 ### Running Unit Tests
 ```bash

@@ -157,6 +157,23 @@ even out. The absolute times are small because the 14-day sample is small. The t
 imbalance and the removed shuffle are the evidence of the effect.
 <!-- crm-metrics-end -->
 
+**Known limitations (CRM and eNPS).**
+
+- **Non-atomic publishing across tables.** Each Silver job replaces its clean,
+  quarantine and answer tables in separate Delta commits. Delta has no multi-table
+  transaction. If a job fails midway, the tables can disagree for that date until it
+  is rerun. A rerun of the same date always repairs them, because every write replaces
+  the `_batch_date` scope.
+- **Audit table writes.** `dq/framework.py` (shared) deletes the audit scope and then
+  appends new rows. Two jobs writing the same scope at the same moment could race. The
+  DAG runs one job per scope (`max_active_runs=1`), so this does not happen in normal
+  operation.
+- **Shared verification root.** `scripts/verify_crm_enps.py` always writes
+  `lakehouse/crm_enps_verification/`, so run one instance at a time.
+- **No authentication in the reporting app.** The Streamlit app, including the CRM tab,
+  is meant for the local Docker network only. Exposing it beyond that needs an
+  authenticating proxy.
+
 ---
 
 ## 6. Data Quality & Quarantine Architecture

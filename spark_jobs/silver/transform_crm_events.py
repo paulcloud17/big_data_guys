@@ -43,9 +43,10 @@ PAYLOADS = {
         "next_step_days": "INT",
     },
 }
-PAYLOAD_SCHEMA = ", ".join(
-    f"{name} {dtype}" for fields in PAYLOADS.values() for name, dtype in fields.items()
-) + ", _corrupt_record STRING"
+PAYLOAD_SCHEMA = (
+    ", ".join(f"{name} {dtype}" for fields in PAYLOADS.values() for name, dtype in fields.items())
+    + ", _corrupt_record STRING"
+)
 
 
 def client_lookup(clients: DataFrame) -> DataFrame:
