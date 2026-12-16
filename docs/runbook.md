@@ -170,27 +170,33 @@ validated sanity counts: [`finance.md`](./finance.md).
 3. Trigger a single logical date or run a backfill via CLI:
 
 ```bash
-# Trigger a single batch date
-docker compose exec airflow-scheduler airflow dags trigger medallion_daily_pipeline --logical-date 2026-01-01
+docker compose exec airflow-scheduler airflow dags unpause medallion_daily_pipeline
 
-# TODO: Document your verified 14-day slice (`2026-01-01` to `2026-01-14`) and full 200-day backfill (`2026-01-01` to `2026-07-19`) commands below, and ensure incremental runs remain ready for the 70-day holdout (`2026-07-20` to `2026-09-27`):
-# docker compose exec airflow-scheduler airflow dags backfill ...
+# One day
+docker compose exec airflow-scheduler airflow dags backfill medallion_daily_pipeline -s 2026-01-01 -e 2026-01-01
+
+# 14-day slice
+docker compose exec airflow-scheduler airflow dags backfill medallion_daily_pipeline -s 2026-01-01 -e 2026-01-14
 ```
 
-<!-- TODO: Document how long the 14-day slice and 200-day backfill took, and any concurrency/pool settings you tuned. -->
+For the full 200 days and the holdout use the one-session runner, which calls the same jobs.
+Commands and measured times: [`orchestration_dq.md`](./orchestration_dq.md#4-commands).
 
 ---
 
 ## 5. Idempotency Verification Procedure
 
-<!-- TODO: Run the same `batch_date` twice (e.g., `2026-01-05`) across Bronze, Silver, Quarantine, Gold, and `dq_audit_results`, and document the verification commands and observed row counts proving zero duplicates. -->
+The automated proof is `tests/test_dq_gates_and_pipeline.py`: it processes three days, repeats
+the oldest one and compares the row count of every Bronze, Silver, quarantine, Gold and DQ table.
 
 ```bash
-# Example verification command template:
-# 1. Run pipeline for 2026-01-05
-# 2. Record row counts across bronze/*, silver/*, silver_quarantine/*, gold/*, dq/dq_audit_results
-# 3. Re-run pipeline for 2026-01-05
-# 4. Assert exact count equality
+docker compose run --rm --no-deps spark-master pytest -v tests/test_dq_gates_and_pipeline.py
+```
+
+On the real data, note the counts in the Streamlit overview, repeat one finished day and compare:
+
+```bash
+docker compose exec airflow-scheduler airflow dags backfill medallion_daily_pipeline -s 2026-01-05 -e 2026-01-05 --reset-dagruns -y
 ```
 
 ---
