@@ -84,6 +84,67 @@ docker compose exec spark-master spark-submit \
   --batch-date 2026-01-01
 ```
 
+### CRM and eNPS
+
+Run from the root of the repository with Docker Desktop running. The tests use temporary
+Delta tables. The verification command creates isolated inputs from the local course
+files using the Bronze schema of `spark_jobs/bronze/ingest_crm_surveys.py`
+([PR #10](https://github.com/paulcloud17/big_data_guys/pull/10)). Each invocation replaces the
+verification tables under `lakehouse/crm_enps_verification/` and leaves the regular
+lakehouse tables untouched.
+
+```powershell
+docker compose run --rm --no-deps -T spark-master pytest -q tests/test_silver_crm.py tests/test_silver_surveys.py
+docker compose run --rm --no-deps -T -e "SPARK_MASTER_URL=local[2]" spark-master /opt/spark/bin/spark-submit --master "local[2]" --driver-memory 2g /opt/workspace/scripts/verify_crm_enps.py
+```
+
+Append `--days 14` to the second command for a short run. The default runs 200 days
+and also checks the first 14 days. The following counts are expectations from the
+course files. The execution report includes a `verified_counts` entry for each
+window that passed.
+
+| Check | 1–14 January | 1 January – 19 July |
+| :--- | ---: | ---: |
+| CRM events | 42,507 | 601,497 |
+| VIP events | 19,151 | 270,855 |
+| Raw surveys | 787 | 2,059 |
+| Unique submissions | 746 | 1,954 |
+| Invalid Q01 | 4 | 11 |
+| Valid answers | 7,422 | 19,431 |
+| Quarantined answers | 38 | 109 |
+| Blank comments before routing | 62 | 178 |
+
+Open `lakehouse/crm_enps_verification/spark_metrics.json` after completion. For the
+UI, run `docker compose up -d spark-history` and open
+[History Server](http://localhost:18080). Select the reported application and the
+two stage IDs. Keep the aggregate results in [architecture.md](architecture.md).
+Do not commit data files or event logs.
+
+#### Daily production jobs
+
+First load `bronze/crm_events` and `bronze/employee_surveys` with
+`spark_jobs/bronze/ingest_crm_surveys.py`, `bronze/survey_questions` from [PR #8](https://github.com/paulcloud17/big_data_guys/pull/8),
+and `silver/silver_clients` from the reference pipeline. With the cluster running,
+use the existing `--batch-date` and optional `--run-id` arguments.
+
+```bash
+docker compose exec spark-master spark-submit /opt/workspace/spark_jobs/silver/transform_crm_events.py --batch-date 2026-01-09
+docker compose exec spark-master spark-submit /opt/workspace/spark_jobs/silver/transform_surveys.py --batch-date 2026-01-09
+```
+
+For a contiguous backfill, pass `--batch-date 2026-01-01 --end-date 2026-01-14` to both
+jobs after loading the full interval into Bronze. Repeat a single date to replace its
+output and audit scopes. Missing survey rows outside pulse windows are expected.
+A missing Bronze table means the upstream ingestion has not initialized it.
+
+The CRM backfill runs Bronze, Silver and Gold day by day. With `--repeat` it runs each
+day twice and fails if any count changes (`bronze = silver + quarantine` and
+`silver = sum(gold.event_count)`). It needs `silver/silver_clients` first.
+
+```powershell
+docker compose run --rm --no-deps -T -e "SPARK_MASTER_URL=local[2]" spark-master /opt/spark/bin/spark-submit --master "local[2]" --driver-memory 2g /opt/workspace/spark_jobs/crm_backfill.py --start 2026-01-01 --end 2026-01-14 --repeat
+```
+
 ### Running Unit Tests
 ```bash
 docker compose run --rm spark-master pytest -v
