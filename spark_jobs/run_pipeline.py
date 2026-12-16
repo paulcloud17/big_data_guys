@@ -104,7 +104,18 @@ def main() -> None:
     if args.end_date < args.start_date:
         parser.error("--end-date must be on or after --start-date")
 
-    spark = get_spark_session("pipeline-backfill")
+    spark = get_spark_session(
+        "pipeline-backfill",
+        extra_conf={
+            # One session runs thousands of small jobs: keep their history out of memory.
+            "spark.eventLog.enabled": "false",
+            "spark.sql.ui.retainedExecutions": "20",
+            "spark.ui.retainedJobs": "100",
+            "spark.ui.retainedStages": "100",
+            # Delta uses 50 tasks per table snapshot by default, too many for our table sizes.
+            "spark.databricks.delta.snapshotPartitions": "4",
+        },
+    )
     try:
         day = args.start_date
         while day <= args.end_date:
