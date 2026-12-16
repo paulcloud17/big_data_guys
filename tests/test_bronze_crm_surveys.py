@@ -52,11 +52,21 @@ def test_daily_crm_and_intermittent_surveys(spark, tmp_path):
     for row in surveys:
         assert row.answers[0].asDict() == answer
         assert row.enps_score == -1
-    for row in events + surveys:
-        day = quiet_day if row in events[1:] else pulse_day
+    expected_rows = [
+        ("crm_events", events[0], pulse_day),
+        ("crm_events", events[1], quiet_day),
+        ("crm_events", events[2], quiet_day),
+        *[("employee_surveys", row, pulse_day) for row in surveys],
+    ]
+    for dataset, row, day in expected_rows:
         assert row._batch_date == date.fromisoformat(day)
         assert row._ingested_at is not None
-        assert row._source_file.endswith(f"date={day}/part-000.jsonl")
+        expected_path = (landing / dataset / f"date={day}" / "part-000.jsonl").resolve()
+        assert row._source_file in {
+            expected_path.as_uri(),
+            f"file://{expected_path.as_posix()}",
+            expected_path.as_posix(),
+        }
 
     # A corrected daily input replaces old values; an off-wave retry preserves the pulse.
     drop("crm_events", pulse_day, [visit])
