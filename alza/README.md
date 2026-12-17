@@ -28,3 +28,14 @@ This folder is its **own uv project** (PySpark 4.3 + local Java 21), independent
 - Test month Dec 2015 (mirrors validation), robustness checks Dec 2013/2014.
 - Two target versions: A full product×month grid incl. zeros, B months with sales only.
 - Baseline to beat on validation (Dec 2016): `baseline_pred` → RMSE 22.9k / MAE 7.3k.
+
+## Milestones 2 and 3 results
+- Split: rolling origin, one fold per December, training always cut at October of the same year (M−2).
+  Tuning on Dec 2013 + Dec 2014, test Dec 2015, validation Dec 2016. No `CrossValidator` (random folds would use the future).
+- Pipeline: `StringIndexer → VectorAssembler → GBTRegressor`, parametrised by what the trees learn:
+  `raw` demand, `season` (demand ÷ season factor) or `residual` (correction to the baseline rule).
+- Key tuning findings: `maxBins` 40 → 2048 (trees could not separate the giant products), then `residual`
+  structure with product-only features, depth 3, 80 trees, dataset A.
+- Final GBT on validation: **RMSE 25.1k / MAE 7.7k** (defaults: 102k on test). The baseline rule stays ~10 % better:
+  with 2–3 Decembers of history the product-level corrections do not carry over to a new year.
+- Full notebook run takes ~20 min locally (about 30 GBT fits).
