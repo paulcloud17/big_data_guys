@@ -2,7 +2,7 @@
 
 Net revenue = invoices + credit notes (credit notes are negative). Labor cost prices every
 timesheet row with the hourly rate valid on its `work_date` (half-open SCD2 interval).
-The overall project view is the sum over months, computed in the dashboard.
+`gold_project_summary` is the overall view: one row per project, summed over months.
 """
 
 from __future__ import annotations
@@ -75,6 +75,22 @@ def build_project_profitability(
     )
 
 
+def build_project_summary(monthly: DataFrame) -> DataFrame:
+    """Overall view: one row per project, summed over all months."""
+    totals = monthly.groupBy("project_id", "client_id", "status", "budget_eur").agg(
+        *[F.sum(c).alias(c) for c in AMOUNTS]
+    )
+    return (
+        totals.withColumn("gross_margin_eur", F.col("net_revenue_eur") - F.col("labor_cost_eur"))
+        .withColumn(
+            "gross_margin_pct", safe_pct(F.col("gross_margin_eur"), F.col("net_revenue_eur"))
+        )
+        .withColumn(
+            "budget_utilization_pct", safe_pct(F.col("labor_cost_eur"), F.col("budget_eur"))
+        )
+    )
+
+
 def run(
     spark: SparkSession,
     batch_date: str,
@@ -88,6 +104,7 @@ def run(
         read_silver(spark, lakehouse_root, "silver_projects"),
     )
     write_gold(mart, lakehouse_root, "gold_project_profitability")
+    write_gold(build_project_summary(mart), lakehouse_root, "gold_project_summary")
 
 
 if __name__ == "__main__":

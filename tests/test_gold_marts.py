@@ -9,7 +9,10 @@ import pytest
 from spark_jobs.gold.build_department_finance import build_department_finance
 from spark_jobs.gold.build_employee_churn_features import build_churn_features
 from spark_jobs.gold.build_hr_enps_analytics import build_hr_enps_analytics
-from spark_jobs.gold.build_project_profitability import build_project_profitability
+from spark_jobs.gold.build_project_profitability import (
+    build_project_profitability,
+    build_project_summary,
+)
 
 EMPLOYEE_SCHEMA = (
     "emp_id string, department string, seniority_level string, work_mode string, "
@@ -96,6 +99,26 @@ def test_profitability_uses_point_in_time_rate(spark, employees, timesheets):
     assert row["labor_cost_eur"] == 8 * 50.0 + 8 * 60.0
     assert row["gross_margin_eur"] == 920.0
     assert row["budget_utilization_pct"] == pytest.approx(10.0)
+
+
+def test_project_summary_sums_all_months(spark, employees, timesheets):
+    invoices = spark.createDataFrame(
+        [
+            ("P1", date(2026, 1, 5), 1000.0, False),
+            ("P1", date(2026, 2, 5), 500.0, False),
+        ],
+        "project_id string, issued_date date, amount_eur double, is_credit_note boolean",
+    )
+    projects = spark.createDataFrame(
+        [("P1", "C1", "Active", 8800.0)],
+        "project_id string, client_id string, status string, budget_eur double",
+    )
+    monthly = build_project_profitability(invoices, timesheets, employees, projects)
+    row = build_project_summary(monthly).first()
+
+    assert monthly.count() == 2
+    assert row["net_revenue_eur"] == 1500.0
+    assert row["labor_cost_eur"] == 880.0
 
 
 def test_profitability_margin_pct_is_null_without_revenue(spark, employees, timesheets):

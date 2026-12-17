@@ -6,26 +6,27 @@
 
 ## 1. System & Medallion Architecture Diagram
 
-<!-- TODO: Expand this Mermaid diagram to reflect all 10 Bronze tables, your Silver cleansed & quarantine tables, the 5 Gold marts, DQ gates, Airflow orchestration, and the Streamlit/DuckDB reporting layer. -->
-
 ```mermaid
 flowchart LR
-    Landing["Landing Zone (./data/landing)"] --> Bronze["Bronze Layer (Delta - Raw)"]
-    Bronze --> DQBronze{"DQ Bronze Gate"}
-    DQBronze --> Silver["Silver Layer (Delta - Conformed)"]
-    DQBronze --> Quarantine["Silver Quarantine (Delta)"]
-    Silver --> DQSilver{"DQ Silver Gate"}
-    DQSilver --> Gold["Gold Layer (5 Data Marts)"]
-    DQSilver --> Audit["dq_audit_results (Delta)"]
-    Gold --> DQGold{"DQ Gold Gate"}
-    DQGold --> Reporting["Reporting Layer (Streamlit + DuckDB)"]
+    Landing["Landing Zone<br/>10 datasets"] --> Bronze["Bronze (Delta, raw)<br/>+ _batch_date, _ingested_at, _source_file"]
+    Bronze --> DQBronze{"DQ Bronze gate"}
+    DQBronze --> Silver["Silver (Delta, conformed)<br/>SCD2, FX LOCF, EUR amounts, skew-safe CRM"]
+    Silver --> Quarantine["silver_quarantine<br/>dq_reasons per rejected row"]
+    Silver --> DQSilver{"DQ Silver gate"}
+    DQSilver --> Gold["Gold (5 marts + project summary + comments)"]
+    Gold --> DQGold{"DQ Gold gate"}
+    DQBronze -.-> Audit[("dq_audit_results")]
+    DQSilver -.-> Audit
+    DQGold -.-> Audit
+    DQGold --> Refresh["refresh_reporting<br/>dq_daily_row_counts"]
+    Refresh --> Reporting["Streamlit + DuckDB<br/>4 views, Gold and DQ tables only"]
+    Gold --> Reporting
+    Airflow["Airflow DAG<br/>one batch_date per run"] -.-> Landing
 ```
 
 ---
 
 ## 2. Storage Format & Partitioning Strategy
-
-<!-- TODO: Document your Delta Lake directory structure, partitioning keys, and idempotent write strategy (e.g., overwrite vs. replaceWhere / Delta MERGE / delete+append by _batch_date). -->
 
 | Layer | Path Pattern | Partition Column(s) | Write / Idempotency Strategy |
 | :--- | :--- | :--- | :--- |
@@ -33,7 +34,7 @@ flowchart LR
 | **Bronze (Daily Batch)** | `lakehouse/bronze/<table>` | `_batch_date` | `replaceWhere` on one day |
 | **Silver** | `lakehouse/silver/<table>` | `_batch_date` for daily facts, none for dimensions, SCD2 and FX | `replaceWhere` on one day / full overwrite |
 | **Silver Quarantine** | `lakehouse/silver_quarantine/<table>` | `_batch_date` | Delete `_batch_date` + append |
-| **Gold** | `lakehouse/gold/<table>` | <!-- TODO --> | <!-- TODO --> |
+| **Gold** | `lakehouse/gold/<table>` | none (`gold_client_engagement`: `_batch_date`) | Each mart is rebuilt from all Silver data and overwritten in one Delta commit; the CRM mart uses `replaceWhere` on the day |
 | **DQ Audit** | `lakehouse/dq/dq_audit_results` | `batch_date` | Delete `(batch_date, layer, table_name)` + append |
 
 ---
@@ -221,10 +222,27 @@ Gate design and all gate checks: [`orchestration_dq.md`](./orchestration_dq.md).
 
 ---
 
+### Gold marts
+
+| Table | Grain | Key rules |
+| :--- | :--- | :--- |
+| `gold_project_profitability` | project, month | net revenue = invoices + credit notes; labor cost uses the hourly rate valid on `work_date` (half-open SCD2 join) |
+| `gold_project_summary` | project | the same metrics summed over all months |
+| `gold_department_finance` | department, category, month | headcount at month end; billable utilization = billable hours / (headcount x weekdays x 8 h) |
+| `gold_client_engagement` | client, tier, event type, date | built per day by the CRM job |
+| `gold_hr_enps_analytics` | department, seniority, work mode, survey wave | eNPS = (promoters - detractors) / respondents x 100; attrition split by `churn_type` |
+| `gold_hr_survey_comments` | survey, question | written answers without employee id, for the dashboard |
+| `gold_employee_churn_features` | employee | snapshot 2026-01-17, features only from data up to the cut, 90-day target (NULL while unobserved) |
+
+Every mart except the CRM one is rebuilt from all Silver data, so repeating a day or running days
+out of order gives the same table. Details and KPI decisions: [`gold_reporting.md`](./gold_reporting.md).
+
 ## 7. Orchestration & Reporting Layer Design
 
 The DAG `medallion_daily_pipeline` runs daily and processes one `batch_date` at a time:
 landing check, five Bronze jobs, Bronze gate, eight Silver jobs, Silver gate, five Gold marts,
 Gold gate and the reporting refresh. Tasks retry twice and time out after 30 minutes.
 Dependencies, settings, idempotency and commands: [`orchestration_dq.md`](./orchestration_dq.md).
-Streamlit reads Delta tables through DuckDB `delta_scan` (`reporting/db.py`).
+Streamlit reads only Gold and DQ Delta tables through DuckDB `delta_scan` (`reporting/db.py`).
+Views: finance (`reporting/views.py`), HR and eNPS (`views.py`), CRM (`reporting/crm.py`), pipeline and DQ
+health (`views.py`, from `dq_audit_results` and `dq_daily_row_counts`).

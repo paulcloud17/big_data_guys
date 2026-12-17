@@ -163,6 +163,25 @@ validated sanity counts: [`finance.md`](./finance.md).
 
 ---
 
+### Gold marts and dashboard
+
+Gold jobs read Silver and need all Silver jobs of the same day to have run. Each job rebuilds
+its table from all Silver data, so repeating a day gives the same result:
+
+```powershell
+docker compose run --rm --no-deps -T spark-master spark-submit /opt/workspace/spark_jobs/gold/build_project_profitability.py --batch-date 2026-01-14
+docker compose run --rm --no-deps -T spark-master pytest -q tests/test_gold_marts.py tests/test_reporting.py
+```
+
+Jobs: `build_project_profitability.py` (also writes `gold_project_summary`),
+`build_department_finance.py`, `build_client_engagement.py`, `build_hr_enps_analytics.py`
+(also `gold_hr_survey_comments`), `build_employee_churn_features.py`. The eNPS and churn marts
+are skipped (and the Gold gate only warns) before the first survey wave, and the churn mart
+before the cut date 2026-01-17. Open the dashboard at `http://localhost:8501` and check the
+overview tab for tables that are still *Not built yet*. KPI definitions: [`gold_reporting.md`](./gold_reporting.md).
+
+---
+
 ## 4. Daily Runs & Historical Backfills (Airflow)
 
 1. Open the Airflow UI at `http://localhost:8080` (default credentials: `admin` / `admin`).
@@ -232,4 +251,10 @@ docker compose exec airflow-scheduler airflow dags backfill medallion_daily_pipe
   chmod -R a+rX data/landing        # read access for the containers
   chmod -R a+rwX lakehouse logs     # write access for Spark / Airflow
   ```
-- <!-- TODO: Add any project-specific issues and fixes you encountered (e.g., weekend `fx_rates` sensor handling, Spark memory tuning, DuckDB Delta lock/refresh notes). -->
+- **Dashboard shows "not built yet" for a Gold table.** The table does not exist before its first
+  run. The eNPS mart needs `silver_survey_*` (first wave 2026-01-09), the churn mart needs a batch
+  date on or after 2026-01-17. Run the Silver jobs and then the Gold job for that date.
+- **Gold gate fails on missing columns.** `dq_gold_gate` lists the columns each mart must have;
+  a renamed column in a Gold job stops the DAG before reporting.
+- **Windows without virtualization:** Docker Desktop cannot start. Use GitHub Codespaces or the
+  CI run of a pull request for the Spark tests.

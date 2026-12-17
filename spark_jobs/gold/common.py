@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable
 
+from delta.tables import DeltaTable
 from pyspark.sql import Column, DataFrame, SparkSession
 from pyspark.sql import functions as F
 
@@ -20,6 +21,11 @@ def read_silver(spark: SparkSession, lakehouse_root: str | None, table: str) -> 
     return spark.read.format("delta").load(
         join_path(get_lakehouse_root(lakehouse_root), "silver", table)
     )
+
+
+def silver_exists(spark: SparkSession, lakehouse_root: str | None, *tables: str) -> bool:
+    root = get_lakehouse_root(lakehouse_root)
+    return all(DeltaTable.isDeltaTable(spark, join_path(root, "silver", table)) for table in tables)
 
 
 def write_gold(df: DataFrame, lakehouse_root: str | None, table: str) -> None:

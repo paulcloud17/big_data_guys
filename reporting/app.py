@@ -18,12 +18,14 @@ from reporting.db import (
 from reporting.views import render_dq, render_finance, render_hr
 
 EXPECTED_TABLES: list[tuple[str, str, str]] = [
-    ("Reference Silver", "silver/silver_clients", "Reference starter table"),
-    ("DQ Audit", "dq/dq_audit_results", "Pipeline data quality audit log"),
+    ("DQ", "dq/dq_audit_results", "Pipeline data quality audit log"),
+    ("DQ", "dq/dq_daily_row_counts", "Rows ingested vs. quarantined per day"),
     ("Gold", "gold/gold_project_profitability", "Project revenue, labor cost & margin"),
+    ("Gold", "gold/gold_project_summary", "Overall project margin & budget use"),
     ("Gold", "gold/gold_department_finance", "Department expenses & utilization"),
     ("Gold", "gold/gold_client_engagement", "CRM events, API latency & ARR delta"),
     ("Gold", "gold/gold_hr_enps_analytics", "eNPS, Q02-Q10 drivers & attrition"),
+    ("Gold", "gold/gold_hr_survey_comments", "Anonymised written survey comments"),
     ("Gold", "gold/gold_employee_churn_features", "Point-in-time ML churn features"),
 ]
 

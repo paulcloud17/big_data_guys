@@ -34,13 +34,15 @@ spark-lakehouse-starter/
 │   ├── common/spark_session.py   # Shared Delta/S3A SparkSession builder & path helpers
 │   ├── bronze/                   # Reference `ingest_clients.py` + TODO skeletons
 │   ├── silver/                   # Reference `transform_clients.py` + TODO skeletons
-│   └── gold/                     # TODO skeletons for the 5 Gold marts
+│   └── gold/                     # 5 Gold marts + `dq_gold_gate` (`docs/gold_reporting.md`)
 ├── dq/
 │   ├── framework.py              # `DQCheckResult`, `dq_audit_results` Delta writer, gate runner
 │   └── checks.py                 # TODO skeletons for full Bronze/Silver/Gold DQ suite
 ├── reporting/
 │   ├── db.py                     # DuckDB `delta_scan` helper
-│   └── app.py                    # Streamlit Home status page + 4 TODO view tabs
+│   ├── app.py                    # Streamlit app: overview + 4 views (finance, HR, CRM, DQ health)
+│   ├── views.py / metrics.py     # Finance, HR and DQ views + KPI math (pandas)
+│   └── crm.py                    # CRM view
 ├── tests/
 │   ├── conftest.py               # PySpark local session fixture
 │   ├── test_clients_pipeline.py  # Working tests for reference `clients` Bronze/Silver & DQ audit

@@ -16,11 +16,15 @@ checks columns, grain and KPI ranges afterwards.
 | Table | Grain | Notes |
 | :--- | :--- | :--- |
 | `gold_project_profitability` | project, month | net revenue = invoices + credit notes; labor cost uses the rate valid on `work_date` |
+| `gold_project_summary` | project | the same metrics summed over all months |
 | `gold_department_finance` | department, category, month | headcount and utilization are per department-month, repeated on each category row |
 | `gold_client_engagement` | client, tier, event type, date | built by the CRM owner (`spark_jobs/common/crm.py`) |
 | `gold_hr_enps_analytics` | department, seniority, work mode, survey wave | eNPS, Q02-Q10 averages, attrition, plus the counts they come from |
 | `gold_hr_survey_comments` | survey, question | written answers without employee id, for the dashboard |
 | `gold_employee_churn_features` | employee | snapshot 2026-01-17; built only for batch dates on or after the cut |
+
+The eNPS and churn jobs print a message and skip when `silver_survey_*` does not exist yet
+(before the first wave); the churn job also skips before the cut date.
 
 ## KPI decisions
 

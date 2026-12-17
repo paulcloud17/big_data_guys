@@ -15,6 +15,7 @@ from spark_jobs.gold.common import (
     join_employee_versions,
     read_silver,
     run_cli,
+    silver_exists,
     write_gold,
 )
 
@@ -167,6 +168,10 @@ def run(
     lakehouse_root: str | None = None,
     run_id: str | None = None,
 ) -> None:
+    if not silver_exists(spark, lakehouse_root, "silver_survey_responses", "silver_survey_answers"):
+        # Surveys arrive in pulse waves; before the first one Silver has nothing to read.
+        print(f"No Silver survey tables yet; skipping batch_date={batch_date}")
+        return
     responses = read_silver(spark, lakehouse_root, "silver_survey_responses")
     answers = read_silver(spark, lakehouse_root, "silver_survey_answers")
     employees = read_silver(spark, lakehouse_root, "silver_employees_scd2")

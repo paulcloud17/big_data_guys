@@ -13,7 +13,7 @@ from datetime import date, timedelta
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
-from spark_jobs.gold.common import read_silver, run_cli, write_gold
+from spark_jobs.gold.common import read_silver, run_cli, silver_exists, write_gold
 
 CUT_DATE = date(2026, 1, 17)
 HORIZON_DAYS = 90
@@ -132,6 +132,9 @@ def run(
 ) -> None:
     if date.fromisoformat(batch_date) < CUT_DATE:
         print(f"No churn snapshot before {CUT_DATE}; skipping batch_date={batch_date}")
+        return
+    if not silver_exists(spark, lakehouse_root, "silver_survey_responses", "silver_survey_answers"):
+        print(f"No Silver survey tables yet; skipping batch_date={batch_date}")
         return
     features = build_churn_features(
         read_silver(spark, lakehouse_root, "silver_employees_scd2"),
