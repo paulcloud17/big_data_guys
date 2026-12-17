@@ -1,24 +1,94 @@
-"""Gold mart skeleton for `gold_project_profitability`.
+"""Gold: `gold_project_profitability` at grain (project_id, year_month).
 
-TODO (Student Deliverable):
-- Grain: `(project_id, year_month)` (plus optional overall project summary view).
-- Metrics (see `docs/STUDENT_ASSIGNMENT.md` Section 4.2.C & `docs/SANITY_CHECKS.md`):
-  - `invoiced_revenue_eur`, `credit_notes_eur`, `net_revenue_eur`
-  - `billable_hours`
-  - `labor_cost_eur`: join `silver_timesheets` to `silver_employees_scd2` using the
-    employee's point-in-time `hourly_rate_eur` valid on `work_date`
-  - `gross_margin_eur`, `gross_margin_pct` (safe division -> NULL when net_revenue_eur = 0)
-  - `budget_utilization_pct`
-- Write idempotently to `gold/gold_project_profitability` (Delta).
+Net revenue = invoices + credit notes (credit notes are negative). Labor cost prices every
+timesheet row with the hourly rate valid on its `work_date` (half-open SCD2 interval).
+`gold_project_summary` is the overall view: one row per project, summed over months.
 """
 
 from __future__ import annotations
 
-import argparse
+from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import functions as F
 
-from pyspark.sql import SparkSession
+from spark_jobs.gold.common import (
+    join_employee_versions,
+    read_silver,
+    run_cli,
+    safe_pct,
+    write_gold,
+    year_month,
+)
 
-from spark_jobs.common.spark_session import get_spark_session
+AMOUNTS = (
+    "invoiced_revenue_eur",
+    "credit_notes_eur",
+    "net_revenue_eur",
+    "billable_hours",
+    "labor_cost_eur",
+    "unpriced_hours",
+)
+
+
+def build_project_profitability(
+    invoices: DataFrame, timesheets: DataFrame, employees: DataFrame, projects: DataFrame
+) -> DataFrame:
+    amount = F.col("amount_eur")
+    revenue = (
+        invoices.withColumn("year_month", year_month("issued_date"))
+        .groupBy("project_id", "year_month")
+        .agg(
+            F.sum(F.when(~F.col("is_credit_note"), amount).otherwise(0.0)).alias(
+                "invoiced_revenue_eur"
+            ),
+            F.sum(F.when(F.col("is_credit_note"), amount).otherwise(0.0)).alias("credit_notes_eur"),
+            F.sum(amount).alias("net_revenue_eur"),
+        )
+    )
+    priced = join_employee_versions(
+        timesheets.select("emp_id", "project_id", "work_date", "hours"),
+        employees.select("emp_id", "hourly_rate_eur", "valid_from", "valid_to"),
+        "work_date",
+    )
+    labor = (
+        priced.withColumn("year_month", year_month("work_date"))
+        .groupBy("project_id", "year_month")
+        .agg(
+            F.sum("hours").alias("billable_hours"),
+            F.sum(F.col("hours") * F.col("hourly_rate_eur")).alias("labor_cost_eur"),
+            # Hours without a matching employee version are shown, not silently priced at 0.
+            F.sum(F.when(F.col("hourly_rate_eur").isNull(), F.col("hours")).otherwise(0.0)).alias(
+                "unpriced_hours"
+            ),
+        )
+    )
+    monthly = revenue.join(labor, ["project_id", "year_month"], "full").fillna(0.0, list(AMOUNTS))
+    project_info = F.broadcast(projects.select("project_id", "client_id", "status", "budget_eur"))
+    return (
+        monthly.join(project_info, "project_id", "left")
+        .withColumn("gross_margin_eur", F.col("net_revenue_eur") - F.col("labor_cost_eur"))
+        .withColumn(
+            "gross_margin_pct", safe_pct(F.col("gross_margin_eur"), F.col("net_revenue_eur"))
+        )
+        .withColumn(
+            "budget_utilization_pct", safe_pct(F.col("labor_cost_eur"), F.col("budget_eur"))
+        )
+    )
+
+
+def build_project_summary(monthly: DataFrame) -> DataFrame:
+    """Overall view: one row per project, summed over all months."""
+    totals = monthly.groupBy("project_id", "client_id", "status", "budget_eur").agg(
+        *[F.sum(c).alias(c) for c in AMOUNTS]
+    )
+    return (
+        totals.withColumn("gross_margin_eur", F.col("net_revenue_eur") - F.col("labor_cost_eur"))
+        .withColumn(
+            "gross_margin_pct", safe_pct(F.col("gross_margin_eur"), F.col("net_revenue_eur"))
+        )
+        .withColumn(
+            "budget_utilization_pct", safe_pct(F.col("labor_cost_eur"), F.col("budget_eur"))
+        )
+    )
 
 
 def run(
@@ -27,22 +97,15 @@ def run(
     lakehouse_root: str | None = None,
     run_id: str | None = None,
 ) -> None:
-    """TODO: Build `gold/gold_project_profitability`."""
-    raise NotImplementedError("TODO: Implement gold_project_profitability.")
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Build gold_project_profitability.")
-    parser.add_argument("--batch-date", required=True, help="Logical batch date (YYYY-MM-DD).")
-    parser.add_argument("--lakehouse-root", default=None, help="Override Lakehouse root path.")
-    parser.add_argument("--run-id", default=None, help="Orchestrator run identifier.")
-    return parser.parse_args()
+    mart = build_project_profitability(
+        read_silver(spark, lakehouse_root, "silver_invoices"),
+        read_silver(spark, lakehouse_root, "silver_timesheets"),
+        read_silver(spark, lakehouse_root, "silver_employees_scd2"),
+        read_silver(spark, lakehouse_root, "silver_projects"),
+    )
+    write_gold(mart, lakehouse_root, "gold_project_profitability")
+    write_gold(build_project_summary(mart), lakehouse_root, "gold_project_summary")
 
 
 if __name__ == "__main__":
-    args = parse_args()
-    spark = get_spark_session("gold-project-profitability")
-    try:
-        run(spark, args.batch_date, args.lakehouse_root, args.run_id)
-    finally:
-        spark.stop()
+    run_cli("gold-project-profitability", "Build gold_project_profitability.", run)
