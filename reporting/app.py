@@ -1,8 +1,7 @@
-"""Streamlit Reporting Skeleton for the CorpTech Enterprise Lakehouse.
+"""Streamlit reporting app for the CorpTech Enterprise Lakehouse.
 
-Students must build out the 4 required business & DQ views in this module
-(or split into sub-modules) reading strictly from Gold tables and
-`dq_audit_results` via `reporting.db`.
+Reads only Gold tables and the DQ tables via `reporting.db`. The views live in
+`reporting.views` (finance, HR, DQ health) and `reporting.crm` (CRM).
 """
 
 from __future__ import annotations
@@ -14,9 +13,9 @@ from reporting.crm import render_crm
 from reporting.db import (
     get_lakehouse_root,
     get_table_row_count,
-    read_delta_table,
     table_exists,
 )
+from reporting.views import render_dq, render_finance, render_hr
 
 EXPECTED_TABLES: list[tuple[str, str, str]] = [
     ("Reference Silver", "silver/silver_clients", "Reference starter table"),
@@ -95,45 +94,16 @@ def main() -> None:
         render_overview_tab()
 
     with tab_finance:
-        st.subheader("Finance & Project Profitability (TODO)")
-        st.warning(
-            "TODO: Implement this view reading from `gold/gold_project_profitability` "
-            "and `gold/gold_department_finance`.\n\n"
-            "Required KPIs (see `docs/STUDENT_ASSIGNMENT.md` Section 4.5):\n"
-            "- Net revenue vs. credit notes (EUR)\n"
-            "- Point-in-time labor cost (EUR)\n"
-            "- Top/bottom gross margin projects & budget utilization\n"
-            "- Departmental expense breakdown"
-        )
+        render_finance()
 
     with tab_hr:
-        st.subheader("HR, Attrition & eNPS Pulse (TODO)")
-        st.warning(
-            "TODO: Implement this view reading from `gold/gold_hr_enps_analytics` "
-            "(and optional comment insights).\n\n"
-            "Required KPIs (see `docs/STUDENT_ASSIGNMENT.md` Section 4.5):\n"
-            "- Company & departmental eNPS score\n"
-            "- 10-question driver breakdown (`Q02`–`Q10`)\n"
-            "- Attrition breakdown by department, `work_mode`, and `compa_ratio` bucket\n"
-            "- Filterable written employee comments"
-        )
+        render_hr()
 
     with tab_crm:
         render_crm()
 
     with tab_dq:
-        st.subheader("Pipeline & Data Quality Health (TODO)")
-        st.warning(
-            "TODO: Build interactive DQ health charts, daily ingested vs. quarantined "
-            "metrics, and rule/table failure breakdowns from `dq/dq_audit_results` "
-            "and `silver_quarantine/*`."
-        )
-        audit_df = read_delta_table("dq/dq_audit_results", limit=200)
-        if audit_df is not None:
-            st.caption("Preview of `dq/dq_audit_results` (DuckDB `delta_scan` connectivity check):")
-            st.dataframe(audit_df, use_container_width=True, hide_index=True)
-        else:
-            st.info("No `dq/dq_audit_results` table found yet.")
+        render_dq()
 
 
 if __name__ == "__main__":
