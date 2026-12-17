@@ -20,6 +20,13 @@ def spark() -> Iterator[SparkSession]:
         extra_conf={
             "spark.ui.enabled": "false",
             "spark.eventLog.enabled": "false",
+            # The whole suite shares one JVM: the default 1 GB heap runs out near the end.
+            "spark.driver.memory": "3g",
+            # Delta splits every table snapshot into 50 tasks by default, test tables are tiny.
+            "spark.databricks.delta.snapshotPartitions": "2",
+            "spark.sql.ui.retainedExecutions": "5",
+            "spark.ui.retainedJobs": "50",
+            "spark.ui.retainedStages": "50",
             "spark.sql.warehouse.dir": "/tmp/spark-warehouse-tests",
         },
     )

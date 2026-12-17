@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+import random
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 
+from delta.exceptions import (
+    ConcurrentAppendException,
+    ConcurrentDeleteDeleteException,
+    ConcurrentDeleteReadException,
+)
 from delta.tables import DeltaTable
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
@@ -67,6 +74,27 @@ def _parse_batch_date(value: str | date) -> date:
 
 def _escape_sql_literal(value: str) -> str:
     return value.replace("'", "''")
+
+
+def _retry_on_conflict(operation: Callable[[], None], attempts: int = 5) -> None:
+    """Repeat a Delta operation that lost an optimistic-concurrency race.
+
+    Airflow runs several Silver jobs at once and all of them write to `dq_audit_results`.
+    Each job owns different rows, so repeating the losing operation is safe.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            operation()
+            return
+        except (
+            ConcurrentAppendException,
+            ConcurrentDeleteDeleteException,
+            ConcurrentDeleteReadException,
+        ):
+            if attempt == attempts:
+                raise
+            logger.warning("Audit table write conflict, retry %d/%d", attempt, attempts - 1)
+            time.sleep(attempt + random.random())
 
 
 def check_not_null(
@@ -143,9 +171,16 @@ def write_audit_results(
             )
             for bd, lyr, tbl in sorted(unique_scopes)
         ]
-        DeltaTable.forPath(spark, audit_table_path).delete(" OR ".join(predicates))
-        audit_df.write.format("delta").mode("append").partitionBy("batch_date").save(
-            audit_table_path
+        _retry_on_conflict(
+            lambda: DeltaTable.forPath(spark, audit_table_path).delete(" OR ".join(predicates))
+        )
+        _retry_on_conflict(
+            lambda: (
+                audit_df.write.format("delta")
+                .mode("append")
+                .partitionBy("batch_date")
+                .save(audit_table_path)
+            )
         )
     else:
         audit_df.write.format("delta").mode("overwrite").partitionBy("batch_date").save(
